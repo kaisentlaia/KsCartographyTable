@@ -133,28 +133,44 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
         }
         
-        public void UpdateMapExploredAreasIds(List<FastVec2i> piecesIds)
+        /// <summary>
+        /// Replaces the full list of explored map piece ids stored in the block entity.
+        /// Takes chunk indexes (ToChunkIndex) directly, since every caller already has
+        /// them in that form.
+        /// Only call this once per logical state change (e.g. once when an upload session
+        /// finalizes) - it serializes the whole id list into the block entity state.
+        /// </summary>
+        public void UpdateMapExploredAreasIds(List<ulong> piecesIds, bool markDirty = true)
         {
             EnsureMap();
-            Map.ExploredAreasIds = [.. piecesIds.Select(pieceId => pieceId.ToChunkIndex())];
+            Map.ExploredAreasIds = piecesIds;
             KsCartographyTableModSystem.DebugLog(Api, $"UpdateMapExploredAreasIds {Map.ExploredAreasIds.Count}");
-            MarkDirty();
+            if (markDirty)
+            {
+                MarkDirty();
+            }
         }
 
-        internal void UpdateMapWaypointCount(int waypointCount)
+        internal void UpdateMapWaypointCount(int waypointCount, bool markDirty = true)
         {
             EnsureMap();
             Map.WaypointCount = waypointCount;
             KsCartographyTableModSystem.DebugLog(Api, $"UpdateMapWaypointCount {Map.WaypointCount}");
-            MarkDirty();
+            if (markDirty)
+            {
+                MarkDirty();
+            }
         }
 
-        internal void SetPalantirWaypointPositions(List<Vec3d> palantirWaypoints)
+        internal void SetPalantirWaypointPositions(List<Vec3d> palantirWaypoints, bool markDirty = true)
         {
             EnsureMap();
             Map.PalantirWaypoints = palantirWaypoints;
             KsCartographyTableModSystem.DebugLog(Api, $"UpdatePalantirWaypoints {Map.PalantirWaypoints.Count}");
-            MarkDirty();
+            if (markDirty)
+            {
+                MarkDirty();
+            }
         }
 
         internal DateTime GetPlayerLastDownload(IPlayer forPlayer)
@@ -163,11 +179,14 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             return Map.GetPlayerLastSync(forPlayer);
         }
 
-        internal void SetPlayerSyncToNow(IPlayer player)
+        internal void SetPlayerSyncToNow(IPlayer player, bool markDirty = true)
         {
             EnsureMap();
             Map.SetPlayerLastSync(player);
-            MarkDirty();
+            if (markDirty)
+            {
+                MarkDirty();
+            }
         }
 
         internal bool OnCartographySessionStart(CartographyAction action, IWorldAccessor world, IPlayer byPlayer, BlockSelection blockSel)
@@ -243,7 +262,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 Map.HasWrittenData);
         }
 
-        public void SetWriting(bool writing)
+        public void SetWriting(bool writing, bool markDirty = true)
         {
             EnsureMap();
             if (Map.IsWriting != writing)
@@ -257,7 +276,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 switch (Side)
                 {
                     case EnumAppSide.Server:
-                        MarkDirty();
+                        if (markDirty)
+                        {
+                            MarkDirty();
+                        }
                         break;
                     case EnumAppSide.Client:
                         UpdateFxState(wasWiping, wasPondering, wasWriting);
@@ -267,7 +289,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
         }
 
-        public void SetWiping(bool wiping)
+        public void SetWiping(bool wiping, bool markDirty = true)
         {
             EnsureMap();
             if (Map.IsWiping != wiping)
@@ -281,7 +303,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 switch (Side)
                 {
                     case EnumAppSide.Server:
-                        MarkDirty();
+                        if (markDirty)
+                        {
+                            MarkDirty();
+                        }
                         break;
                     case EnumAppSide.Client:
                         UpdateFxState(wasWiping, wasPondering, wasWriting);
@@ -290,7 +315,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
         }
 
-        public void SetPondering(bool pondering)
+        public void SetPondering(bool pondering, bool markDirty = true)
         {
             EnsureMap();
             if (Map.IsPondering != pondering)
@@ -304,7 +329,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 switch (Side)
                 {
                     case EnumAppSide.Server:
-                        MarkDirty();
+                        if (markDirty)
+                        {
+                            MarkDirty();
+                        }
                         break;
                     case EnumAppSide.Client:
                         UpdateFxState(wasWiping, wasPondering, wasWriting);
@@ -313,12 +341,12 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
         }
 
-        public void SetWritten(bool written)
+        public void SetWritten(bool written, bool markDirty = true)
         {
             Map.HasWrittenData = written;
             KsCartographyTableModSystem.DebugLog(Api, $"SetWritten {written} {Side}");
 
-            if (Api.Side == EnumAppSide.Server)
+            if (Api.Side == EnumAppSide.Server && markDirty)
             {
                 MarkDirty();
             }

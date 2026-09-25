@@ -166,13 +166,23 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
         private void FinalizeUpload(MapSyncPacket packet, BlockEntityCartographyTable blockEntity, IServerPlayer fromPlayer, ServerMapDB mapDB)
         {          
+            var stopwatch = Settings.VerboseDebug ? System.Diagnostics.Stopwatch.StartNew() : null;
 
-            blockEntity.SetPlayerSyncToNow(fromPlayer);
+            // One-shot block entity refresh: the explored id list is taken from the
+            // in-memory id cache (no database scan) and synchronized to clients once per
+            // upload session, instead of after every packet. The individual state updates
+            // below share a single MarkDirty, so one upload finalization causes exactly
+            // one block entity synchronization.
+            if (mapDB != null)
+            {
+                blockEntity.UpdateMapExploredAreasIds(mapDB.GetKnownMapPieceIds(), markDirty: false);
+            }
+            blockEntity.SetPlayerSyncToNow(fromPlayer, markDirty: false);
 
             double km2 = uploadedChunks.TryGetValue(fromPlayer.PlayerUID, out var chunkCount) ? chunkCount * 0.001024 : 0;
             uploadedChunks[fromPlayer.PlayerUID] = 0;
             WaypointSyncResult waypointResult = packet.IncludeWaypoints ? serverWaypointManager.UpdateTableWaypoints(fromPlayer, packet.BlockPos, mapDB) : new WaypointSyncResult(0,0,0,0);
-            
+
             if (km2 == 0 && blockEntity.IsAdvanced)
             {
                 KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_MAP_UP_TO_DATE);
@@ -193,21 +203,24 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             if (km2 == 0 && !waypointResult.Synced)
             {
                 KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting written to false and writing to false");
-                blockEntity.SetWritten(false);
-                blockEntity.SetWriting(false);
+                blockEntity.SetWritten(false, markDirty: false);
+                blockEntity.SetWriting(false, markDirty: false);
+                blockEntity.MarkDirty();
+                stopwatch?.Stop();
+                KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={(mapDB?.KnownMapPieceCount ?? 0)} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
                 return;
             }
 
             if (km2 > 0 && blockEntity.IsAdvanced)
             {
                 KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting written to true");
-                blockEntity.SetWritten(true);
+                blockEntity.SetWritten(true, markDirty: false);
                 KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_MAP_UPDATED, $"{km2:F1}");
             }
             if (waypointResult.Synced)
             {
                 KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting written to true");
-                blockEntity.SetWritten(true);
+                blockEntity.SetWritten(true, markDirty: false);
                 if (waypointResult.Added > 0)
                 {
                     KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_WAYPOINTS_ADDED, waypointResult.Added.ToString());
@@ -222,9 +235,12 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 }
             }
             KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting writing to false");
-            blockEntity.SetWriting(false);
-            blockEntity.UpdateMapWaypointCount(mapDB.GetSharedWaypointsCount());
-            blockEntity.SetPalantirWaypointPositions(mapDB.GetPalantirWaypointPositions());
+            blockEntity.SetWriting(false, markDirty: false);
+            blockEntity.UpdateMapWaypointCount(mapDB.GetSharedWaypointsCount(), markDirty: false);
+            blockEntity.SetPalantirWaypointPositions(mapDB.GetPalantirWaypointPositions(), markDirty: false);
+            blockEntity.MarkDirty();
+            stopwatch?.Stop();
+            KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={(mapDB?.KnownMapPieceCount ?? 0)} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
         }
 
 		public void WipeTableMap(Block block, IPlayer byPlayer, BlockEntityCartographyTable blockEntity)
@@ -405,8 +421,10 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
         internal void CleanupPlayerSessions(IServerPlayer player)
         {
+            // Session keys are "<blockId><playerUID>", so match by suffix. (The previous
+            // exact comparison never matched and leaked sessions of disconnected players.)
             var sessionKeysToRemove = activeSessions.Keys
-                .Where(key => key == player.PlayerUID)
+                .Where(key => key.EndsWith(player.PlayerUID))
                 .ToList();
             
             foreach (var key in sessionKeysToRemove)

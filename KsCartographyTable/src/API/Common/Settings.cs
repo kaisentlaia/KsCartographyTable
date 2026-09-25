@@ -12,6 +12,14 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Common
     {
         public bool ImmersiveMode { get; set; } = false;
         public int ChunksPerPacket { get; set; } = 25;
+        /// <summary>
+        /// Soft upper bound for the serialized size of one map sync packet, in bytes.
+        /// The vanilla survival-mode hard limit is 1,000,000 bytes per packet
+        /// (TcpNetConnection.SetLengthLimit); larger packets get the client disconnected
+        /// ("too large packet of N bytes received"). The default of 512 KiB leaves 2x
+        /// headroom. A batch is flushed when either ChunksPerPacket or this budget is hit.
+        /// </summary>
+        public int TargetPacketBytes { get; set; } = 524288;
         public double PacketDelay { get; set; } = 0.2;
         public bool VerboseDebug { get; set; } = false;
         public bool WaypointUpload { get; set; } = true;
@@ -29,6 +37,12 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Common
                 return SettingsFile.ChunksPerPacket;
             } 
             set { SettingsFile.ChunksPerPacket = value; Save(); } 
+        }
+        public static int TargetPacketBytes {
+            get {
+                return SettingsFile.TargetPacketBytes;
+            }
+            set { SettingsFile.TargetPacketBytes = value; Save(); }
         }
         public static double PacketDelay { 
             get { return SettingsFile.PacketDelay; } 
@@ -80,6 +94,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Common
 
             SettingsFile.ImmersiveMode = false;
             SettingsFile.ChunksPerPacket = 25;
+            SettingsFile.TargetPacketBytes = 524288;
             SettingsFile.PacketDelay = 0.2;
             SettingsFile.VerboseDebug = false;
             SettingsFile.WaypointDownload = true;

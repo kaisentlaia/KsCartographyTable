@@ -10,6 +10,14 @@
         <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
             <_Parameter1>KsCartographyTable.Tests</_Parameter1>
         </AssemblyAttribute>
+        <!--
+            The test assembly is named "VSTests" (see KsCartographyTable.Tests.csproj) so
+            that it can implement IPlayer in fakes, since Vintage Story 1.22.7 gates
+            IPlayer.IsInInteractionRangeOf(BlockPos, float) behind InternalsVisibleTo.
+        -->
+        <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+            <_Parameter1>VSTests</_Parameter1>
+        </AssemblyAttribute>
     </ItemGroup>
 
     <ItemGroup>

@@ -5,6 +5,7 @@ using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.API.Server;
+using Vintagestory.API.Util;
 using Vintagestory.GameContent;
 
 namespace Kaisentlaia.KsCartographyTableMod.GameContent
@@ -81,21 +82,18 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         public bool SendFirstBatch()
         {
-            remainingBatches = new Queue<Dictionary<FastVec2i, MapPieceDB>>();
-
-            var piecesList = MapPieces.ToList();
-
-            for (int i = 0; i < piecesList.Count; i += Settings.ChunksPerPacket)
-            {
-                var batch = piecesList.Skip(i).Take(Settings.ChunksPerPacket).ToDictionary(
-                    kvp => kvp.Key,
-                    kvp => kvp.Value
-                );
-                remainingBatches.Enqueue(batch);
-            }
+            // Byte-aware batching (see MapBatcher): a batch is flushed when either the
+            // serialized byte budget (Settings.TargetPacketBytes) or the piece count
+            // limit (Settings.ChunksPerPacket) is hit - whichever comes first.
+            remainingBatches = MapBatcher.BuildBatches(
+                MapPieces,
+                Settings.ChunksPerPacket,
+                Settings.TargetPacketBytes,
+                (position, bytes) => Api.Logger.Warning($"{CartographyTableConstants.MAP_EVENT} Single map piece at {position.X},{position.Y} serializes to {bytes} bytes, above the {Settings.TargetPacketBytes} byte packet budget; sending it in its own packet"));
 
             return SendNextBatch();
         }
+
         public bool TrySendNextBatch(double currentSeconds)
         {
             // Only send if 1/4 second has passed since last send
