@@ -27,6 +27,54 @@ public static class Program
     private static ICoreAPI fakeApi;
     private static IPlayer player;
 
+    private static void BenchmarkDownloadStart()
+    {
+        Console.WriteLine();
+        Console.WriteLine("Download session start on a fully stocked table (nothing downloaded yet by the player):");
+        Console.WriteLine($"{"pieces",-10} {"OLD full load (ms)",-20} {"OLD RAM (MB)",-13} {"NEW first page (ms)",-20} {"NEW RAM (MB)",-13}");
+        Console.WriteLine(new string('-', 78));
+
+        foreach (int size in new[] { 1000, 10000, 100000, 300000 })
+        {
+            string dbPath = Path.Combine(Path.GetTempPath(), $"kct-bench-dl-{size}-{Guid.NewGuid():N}.db");
+            try
+            {
+                using ServerMapDB mapDB = OpenMapDB(dbPath);
+                for (int uploaded = 0; uploaded < size; uploaded += 10_000)
+                {
+                    Dictionary<FastVec2i, MapPieceDB> chunk = MakePieces(Math.Min(10_000, size - uploaded), uploaded);
+                    mapDB.SetMapPieces(chunk);
+                    mapDB.RegisterMapPieces(chunk.Keys);
+                }
+
+                // OLD (2.0.4/2.0.5): the session loaded ALL unmapped pieces into memory
+                // before sending anything.
+                long beforeBytes = GC.GetTotalAllocatedBytes(precise: false);
+                Stopwatch stopwatch = Stopwatch.StartNew();
+                Dictionary<FastVec2i, MapPieceDB> fullLoad = mapDB.GetNewMapPiecesForPlayer(player);
+                stopwatch.Stop();
+                double oldMs = stopwatch.Elapsed.TotalMilliseconds;
+                double oldMb = (GC.GetTotalAllocatedBytes(precise: false) - beforeBytes) / 1024.0 / 1024.0;
+                fullLoad.Clear();
+                GC.Collect();
+
+                // NEW (2.0.6): the session fetches one page at a time while transferring.
+                beforeBytes = GC.GetTotalAllocatedBytes(precise: false);
+                stopwatch.Restart();
+                MapPiecePage page = mapDB.GetNewMapPiecesForPlayerPage(player, 0, MapTransferSession.DefaultPageSize);
+                stopwatch.Stop();
+                double newMs = stopwatch.Elapsed.TotalMilliseconds;
+                double newMb = (GC.GetTotalAllocatedBytes(precise: false) - beforeBytes) / 1024.0 / 1024.0;
+
+                Console.WriteLine($"{size,-10} {oldMs,20:F0} {oldMb,13:F0} {newMs,20:F1} {newMb,13:F1}");
+            }
+            finally
+            {
+                if (File.Exists(dbPath)) File.Delete(dbPath);
+            }
+        }
+    }
+
     public static void Main(string[] args)
     {
         int[] sizes = args.Length > 0 ? args.Select(int.Parse).ToArray() : [1000, 10000, 100000, 300000, 500000];
@@ -50,6 +98,7 @@ public static class Program
         }
 
         BenchmarkBatchBuilding();
+        BenchmarkDownloadStart();
 
         Console.WriteLine();
         Console.WriteLine("Done.");

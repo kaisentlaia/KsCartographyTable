@@ -173,6 +173,82 @@ public class ServerMapDBShould
         Assert.That(mapDB.GetMapPiecesFromPositions(null), Is.Empty);
     }
 
+    private static Dictionary<FastVec2i, MapPieceDB> TakeFrom(Dictionary<FastVec2i, MapPieceDB> source, int skip, int count)
+    {
+        Dictionary<FastVec2i, MapPieceDB> result = [];
+        foreach (KeyValuePair<FastVec2i, MapPieceDB> kvp in source.Skip(skip).Take(count))
+        {
+            result[kvp.Key] = kvp.Value;
+        }
+        return result;
+    }
+
+    [Test]
+    public void PageThroughNewMapPiecesForPlayerInKeysetOrder()
+    {
+        using ServerMapDB mapDB = OpenNewMapDB();
+
+        Dictionary<FastVec2i, MapPieceDB> stored = MakePieces(1000);
+        mapDB.SetMapPieces(stored);
+        mapDB.RegisterMapPieces(stored.Keys);
+
+        // The player already received the first 300 pieces in an earlier session.
+        mapDB.SetMapPiecesForPlayer(TakeFrom(stored, 0, 300), player);
+
+        List<FastVec2i> downloaded = [];
+        ulong lastPosition = 0;
+        bool hasMore = true;
+        int pages = 0;
+        while (hasMore && pages < 100)
+        {
+            pages++;
+            MapPiecePage page = mapDB.GetNewMapPiecesForPlayerPage(player, lastPosition, 100);
+            downloaded.AddRange(page.Pieces.Keys);
+            lastPosition = page.LastPosition;
+            hasMore = page.HasMore;
+        }
+
+        Assert.That(pages, Is.EqualTo(8), "700 remaining pieces at 100 per page, plus one confirming empty page");
+        Assert.That(hasMore, Is.False);
+        Assert.That(downloaded, Has.Count.EqualTo(700));
+        Assert.That(downloaded.ToHashSet().SetEquals([.. stored.Keys.Skip(300)]), Is.True);
+
+        // The next page after exhaustion is empty and reports no more pages.
+        MapPiecePage exhaustedPage = mapDB.GetNewMapPiecesForPlayerPage(player, lastPosition, 100);
+        Assert.That(exhaustedPage.Pieces, Is.Empty);
+        Assert.That(exhaustedPage.HasMore, Is.False);
+    }
+
+    [Test]
+    public void PageQueryMatchesTheUnpagedQuery()
+    {
+        using ServerMapDB mapDB = OpenNewMapDB();
+
+        Dictionary<FastVec2i, MapPieceDB> stored = MakePieces(500);
+        mapDB.SetMapPieces(stored);
+        mapDB.RegisterMapPieces(stored.Keys);
+        mapDB.SetMapPiecesForPlayer(TakeFrom(stored, 0, 120), player);
+
+        Dictionary<FastVec2i, MapPieceDB> paged = [];
+        ulong lastPosition = 0;
+        bool hasMore = true;
+        while (hasMore)
+        {
+            MapPiecePage page = mapDB.GetNewMapPiecesForPlayerPage(player, lastPosition, 64);
+            foreach (KeyValuePair<FastVec2i, MapPieceDB> kvp in page.Pieces)
+            {
+                paged[kvp.Key] = kvp.Value;
+            }
+            lastPosition = page.LastPosition;
+            hasMore = page.HasMore;
+        }
+
+        Dictionary<FastVec2i, MapPieceDB> unpaged = mapDB.GetNewMapPiecesForPlayer(player);
+
+        Assert.That(paged.Keys.ToHashSet().SetEquals(unpaged.Keys), Is.True);
+        Assert.That(paged.Count, Is.EqualTo(380));
+    }
+
     /// <summary>
     /// The Stage 1 hot-path guard: processing a 50 piece upload batch must not become
     /// dramatically slower just because the database already holds a lot of pieces.

@@ -51,10 +51,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			{
 				if (playerMapDbReader == null)
 				{
-                    string mapPath = Path.Combine(GamePaths.DataPath, "Maps", CoreClientAPI.World.SavegameIdentifier + ".db");
-                    playerMapDbReader = new ServerMapDB(CoreClientAPI);
-                    string error = null;
-                    playerMapDbReader.OpenOrCreate(mapPath, ref error, false, true, false);
+					string mapPath = Path.Combine(GamePaths.DataPath, "Maps", CoreClientAPI.World.SavegameIdentifier + ".db");
+					playerMapDbReader = new ServerMapDB(CoreClientAPI);
+					string error = null;
+					playerMapDbReader.OpenOrCreate(mapPath, ref error, false, true, false);
 				}
 
 				return playerMapDbReader;
@@ -63,33 +63,83 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		public PlayerMapManager(ICoreClientAPI api) {
 			CoreClientAPI = api;
             WorldMapManager = CoreClientAPI.ModLoader.GetModSystem<WorldMapManager>();
-		}
+        }
 
-        public Dictionary<FastVec2i, MapPieceDB> GetNewMapPieces(BlockEntityCartographyTable blockEntity)
+        /// <summary>
+        /// Stage 2: returns the sorted positions of the player's own map pieces that
+        /// the table does not have yet, instead of loading all those pieces into
+        /// memory. The pieces are fetched in pages while the upload session runs (see
+        /// GetPageFromSortedPositions).
+        /// </summary>
+        public List<FastVec2i> GetMissingMapPiecePositions(BlockEntityCartographyTable blockEntity)
         {
             if (!blockEntity.IsAdvanced)
             {
                 return [];
             }
+
             List<FastVec2i> playerMapPiecesIds = PlayerMapDbReader.GetAllMapPiecesIds();
             HashSet<ulong> tableMapPiecesIds = [.. blockEntity.Map.ExploredAreasIds];
-            Dictionary<FastVec2i, MapPieceDB> pieces = [];
+
+            List<FastVec2i> missingPositions;
             if (tableMapPiecesIds.Count == 0)
             {
-                pieces = PlayerMapDbReader.GetAllMapPieces();
-                KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"no pieces ids on map, uploading all player's map pieces {pieces.Count}");
+                missingPositions = [.. playerMapPiecesIds];
+                KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"no pieces ids on map, uploading all player's map pieces {missingPositions.Count}");
             }
             else
             {
-                List<FastVec2i> filteredMapPiecesPositions = tableMapPiecesIds.Count > 0 ? [.. playerMapPiecesIds.Where(id => !tableMapPiecesIds.Contains(id.ToChunkIndex()))] : playerMapPiecesIds;
-                pieces = PlayerMapDbReader.GetMapPiecesFromPositions(filteredMapPiecesPositions);
-                KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"uploading filtered player's map pieces not present on map {pieces.Count}");
+                missingPositions = [.. playerMapPiecesIds.Where(id => !tableMapPiecesIds.Contains(id.ToChunkIndex()))];
+                KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"uploading filtered player's map pieces not present on map {missingPositions.Count}");
             }
 
-            playerMapDbReader?.Dispose();
-            playerMapDbReader = null;
+            // Sort by chunk index so the page fetcher can keyset-page through the list.
+            missingPositions.Sort(ComparePositions);
+            return missingPositions;
+        }
 
-            return pieces;
+        /// <summary>
+        /// Stage 2: fetches one page of pieces for the player's positions after the
+        /// given keyset cursor, from the local map database. Called while the upload
+        /// session runs, so the client never holds more than one page of pieces in
+        /// memory even when uploading a fully explored map.
+        /// </summary>
+        public MapPiecePage GetPageFromSortedPositions(List<FastVec2i> sortedPositions, ulong lastPosition, int limit)
+        {
+            int start = FirstIndexAfterPosition(sortedPositions, lastPosition);
+            int count = Math.Min(limit, sortedPositions.Count - start);
+            if (count <= 0)
+            {
+                return new MapPiecePage([], lastPosition, hasMore: false);
+            }
+
+            List<FastVec2i> slice = sortedPositions.GetRange(start, count);
+            Dictionary<FastVec2i, MapPieceDB> pieces = PlayerMapDbReader.GetMapPiecesFromPositions(slice);
+            return new MapPiecePage(pieces, slice[^1].ToChunkIndex(), start + count < sortedPositions.Count);
+        }
+
+        private static int ComparePositions(FastVec2i a, FastVec2i b)
+        {
+            return a.ToChunkIndex().CompareTo(b.ToChunkIndex());
+        }
+
+        private static int FirstIndexAfterPosition(List<FastVec2i> sortedPositions, ulong position)
+        {
+            int low = 0;
+            int high = sortedPositions.Count;
+            while (low < high)
+            {
+                int middle = low + (high - low) / 2;
+                if (sortedPositions[middle].ToChunkIndex() <= position)
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle;
+                }
+            }
+            return low;
         }
 
         internal void UpdateMap(MapSyncPacket packet)
@@ -100,6 +150,8 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         public void Dispose()
         {
             KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"disposing playerMapDbReader {playerMapDbReader}");
+            playerMapDbReader?.Dispose();
+            playerMapDbReader = null;
             playerMapDb?.Dispose();
             playerMapDb = null;
         }

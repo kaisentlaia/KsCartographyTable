@@ -31,6 +31,15 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
 		[ProtoMember(6)]
 		public bool IncludeWaypoints { get; set; }
+
+		/// <summary>
+		/// Stage 2: set by the sending side of a transfer session (2.0.6+) to request an
+		/// ack of this batch from the receiver. Older peers ignore this unknown field,
+		/// never ack, and the sender falls back to timer pacing. Never set on final
+		/// batches (they end the session, nothing follows to pace).
+		/// </summary>
+		[ProtoMember(7)]
+		public bool RequestAck { get; set; }
 		public MapSyncPacket() { }
 
 		public MapSyncPacket(Dictionary<FastVec2i, MapPieceDB> pieces, Block block, BlockPos blockPos) 
@@ -60,6 +69,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		SqliteCommand getAllMapPieceIdsCmd;
 		SqliteCommand setPlayerExploredMapPieceCmd;
 		SqliteCommand getNewMapPiecesForPlayerCmd;
+		SqliteCommand getNewMapPiecesForPlayerPageCmd;
 		SqliteCommand getMapPieceWithPosCmd;
 		SqliteCommand createWaypointsCmd;
 		SqliteCommand updateWaypointsCmd;
@@ -118,6 +128,21 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 				setPlayerExploredMapPieceCmd.Parameters.Add("@uid", SqliteType.Text);
 				setPlayerExploredMapPieceCmd.Parameters.Add("@pos", SqliteType.Integer, 1);
 				setPlayerExploredMapPieceCmd.Prepare();
+
+				// Stage 2: keyset-paged variant of the new-pieces query, so a download
+				// session never has to load all unmapped pieces into memory at once.
+				getNewMapPiecesForPlayerPageCmd = sqliteConn.CreateCommand();
+				getNewMapPiecesForPlayerPageCmd.CommandText = @"
+                    SELECT m.position, m.data
+                    FROM mappiece m
+                    LEFT JOIN playerchunkmapping p ON m.position = p.position AND p.playerId = @uid
+                    WHERE p.playerId IS NULL AND m.position > @lastPos AND m.data IS NOT NULL
+                    ORDER BY m.position
+                    LIMIT @limit";
+				getNewMapPiecesForPlayerPageCmd.Parameters.Add("@uid", SqliteType.Text);
+				getNewMapPiecesForPlayerPageCmd.Parameters.Add("@lastPos", SqliteType.Integer, 1);
+				getNewMapPiecesForPlayerPageCmd.Parameters.Add("@limit", SqliteType.Integer, 1);
+				getNewMapPiecesForPlayerPageCmd.Prepare();
 
 				getNewMapPiecesForPlayerCmd = sqliteConn.CreateCommand();
 				getNewMapPiecesForPlayerCmd.CommandText = @"
@@ -397,6 +422,41 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			}
 
 			return pieces;
+		}
+
+		/// <summary>
+		/// Stage 2: keyset-paged variant of GetNewMapPiecesForPlayer. Returns at most
+		/// <paramref name="limit"/> pieces the player has not yet downloaded, ordered
+		/// by position, starting after <paramref name="lastPosition"/>. Download
+		/// sessions call this repeatedly while the transfer runs instead of loading
+		/// every unmapped piece into memory at session start. Sent pieces are recorded
+		/// in playerchunkmapping as usual, so interrupted transfers resume where they
+		/// stopped without any extra state.
+		/// </summary>
+		public MapPiecePage GetNewMapPiecesForPlayerPage(IPlayer player, ulong lastPosition, int limit)
+		{
+			Dictionary<FastVec2i, MapPieceDB> pieces = [];
+			ulong lastChunkId = lastPosition;
+			int rows = 0;
+
+			getNewMapPiecesForPlayerPageCmd.Parameters["@uid"].Value = player.PlayerUID;
+			getNewMapPiecesForPlayerPageCmd.Parameters["@lastPos"].Value = lastPosition;
+			getNewMapPiecesForPlayerPageCmd.Parameters["@limit"].Value = limit;
+			using (var reader = getNewMapPiecesForPlayerPageCmd.ExecuteReader())
+			{
+				while (reader.Read())
+				{
+					ulong chunkId = Convert.ToUInt64(reader["position"]);
+					object data = reader["data"];
+					if (data == null) continue;
+
+					pieces[ChunkIdToFastVect2i(chunkId)] = SerializerUtil.Deserialize<MapPieceDB>(data as byte[]);
+					lastChunkId = chunkId;
+					rows++;
+				}
+			}
+
+			return new MapPiecePage(pieces, lastChunkId, hasMore: rows == limit);
 		}
 
 		public void CreateWaypoints(List<CartographyWaypoint> waypoints)
@@ -681,6 +741,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			getAllMapPieceIdsCmd?.Dispose();
 			setPlayerExploredMapPieceCmd?.Dispose();
 			getNewMapPiecesForPlayerCmd?.Dispose();
+			getNewMapPiecesForPlayerPageCmd?.Dispose();
 			getMapPieceWithPosCmd?.Dispose();
 			createWaypointsCmd?.Dispose();
 			updateWaypointsCmd?.Dispose();
