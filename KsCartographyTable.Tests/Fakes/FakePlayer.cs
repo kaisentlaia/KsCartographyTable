@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using NSubstitute;
 using Vintagestory.API.Common;
 using Vintagestory.API.Common.Entities;
+using Vintagestory.API.MathTools;
 using Vintagestory.API.Server;
 
 namespace KsCartographyTable.test.Unit;
@@ -77,6 +78,11 @@ public class FakePlayer : IServerPlayer
         throw new NotImplementedException();
     }
 
+    public bool IsInInteractionRangeOf(Entity entity, float slack = 0.25f)
+    {
+        throw new NotImplementedException();
+    }
+
     public void Disconnect()
     {
         throw new NotImplementedException();
@@ -143,6 +149,11 @@ public class FakePlayer : IServerPlayer
     }
 
     public byte[] GetModdata(string key)
+    {
+        throw new NotImplementedException();
+    }
+
+    public bool IsInInteractionRangeOf(BlockPos pos, float slack = 0.25f)
     {
         throw new NotImplementedException();
     }

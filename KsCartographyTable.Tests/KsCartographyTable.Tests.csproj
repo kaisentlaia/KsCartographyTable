@@ -5,6 +5,13 @@
         <IsPackable>false</IsPackable>
         <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
         <IsTestProject>true</IsTestProject>
+        <!--
+            Vintage Story 1.22.7 marks IPlayer.IsInInteractionRangeOf(BlockPos, float) as
+            internal and only grants access to assemblies named "VSTests" (or
+            "VintagestoryLib"), so the test assembly must use that name to be able to
+            implement IPlayer in fakes.
+        -->
+        <AssemblyName>VSTests</AssemblyName>
     </PropertyGroup>
 
     <ItemGroup>
