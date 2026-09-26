@@ -78,8 +78,6 @@ public class FakeServerWorldAccessor(string fakeSavegameIdentifier, IBlockAccess
 
     public Random Rand => Substitute.For<Random>();
 
-    public long ElapsedMilliseconds => throw new NotImplementedException();
-
     public List<CollectibleObject> Collectibles => Substitute.For<List<CollectibleObject>>();
 
     public IList<Block> Blocks => Substitute.For<IList<Block>>();
