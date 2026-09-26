@@ -103,11 +103,16 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 		{
 			CoreServerAPI.Network.RegisterChannel(CartographyTableConstants.CHANNEL_UPLOAD_TO_SERVER)
 				.RegisterMessageType<MapSyncPacket>()
+				// Stage 2: acks sent to uploading clients once the server absorbed a batch.
+				.RegisterMessageType<MapTransferAckPacket>()
 				.SetMessageHandler<MapSyncPacket>(OnMapUploadRequest);
 
 			CoreServerAPI.Network.RegisterChannel(CartographyTableConstants.CHANNEL_DOWNLOAD_TO_CLIENT)
-				.RegisterMessageType<MapSyncPacket>();
-            
+				.RegisterMessageType<MapSyncPacket>()
+				// Stage 2: acks sent by downloading clients once they absorbed a batch.
+				.RegisterMessageType<MapTransferAckPacket>()
+				.SetMessageHandler<MapTransferAckPacket>(OnDownloadAckFromClient);
+
 			CoreServerAPI.Network.RegisterChannel(CartographyTableConstants.CHANNEL_COMMANDS)
 				.RegisterMessageType<KctCommandPacket>()
 				.SetMessageHandler<KctCommandPacket>(OnKctCommand);
@@ -158,21 +163,53 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
             if (!packet.IsFinalBatch)
             {
+                // Stage 2: confirm to the client that the server absorbed this batch,
+                // so it can send the next one (backpressure). Older clients never set
+                // RequestAck and are never acked.
+                if (packet.RequestAck)
+                {
+                    CoreServerAPI.Network.GetChannel(CartographyTableConstants.CHANNEL_UPLOAD_TO_SERVER)
+                        .SendPacket(new MapTransferAckPacket(packet.BlockId, packet.Pieces.Count), [fromPlayer]);
+                }
                 return;
             }
 
             FinalizeUpload(packet, blockEntity, fromPlayer, mapDB);
 		}
 
+        /// <summary>
+        /// Stage 2: a downloading client confirmed it absorbed a batch. Drives the next
+        /// batch of that session immediately, so downloads run as fast as the client
+        /// can absorb them (backpressure) instead of a fixed timer pace.
+        /// </summary>
+        private void OnDownloadAckFromClient(IServerPlayer fromPlayer, MapTransferAckPacket ack)
+        {
+            string sessionId = ack.BlockId + fromPlayer.PlayerUID;
+            if (activeSessions.TryGetValue(sessionId, out MapTransferSession session) && !session.IsComplete)
+            {
+                session.OnAckReceived();
+            }
+        }
+
         private void FinalizeUpload(MapSyncPacket packet, BlockEntityCartographyTable blockEntity, IServerPlayer fromPlayer, ServerMapDB mapDB)
         {          
+            var stopwatch = Settings.VerboseDebug ? System.Diagnostics.Stopwatch.StartNew() : null;
 
-            blockEntity.SetPlayerSyncToNow(fromPlayer);
+            // One-shot block entity refresh: the explored id list is taken from the
+            // in-memory id cache (no database scan) and synchronized to clients once per
+            // upload session, instead of after every packet. The individual state updates
+            // below share a single MarkDirty, so one upload finalization causes exactly
+            // one block entity synchronization.
+            if (mapDB != null)
+            {
+                blockEntity.UpdateMapExploredAreasIds(mapDB.GetKnownMapPieceIds(), markDirty: false);
+            }
+            blockEntity.SetPlayerSyncToNow(fromPlayer, markDirty: false);
 
             double km2 = uploadedChunks.TryGetValue(fromPlayer.PlayerUID, out var chunkCount) ? chunkCount * 0.001024 : 0;
             uploadedChunks[fromPlayer.PlayerUID] = 0;
             WaypointSyncResult waypointResult = packet.IncludeWaypoints ? serverWaypointManager.UpdateTableWaypoints(fromPlayer, packet.BlockPos, mapDB) : new WaypointSyncResult(0,0,0,0);
-            
+
             if (km2 == 0 && blockEntity.IsAdvanced)
             {
                 KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_MAP_UP_TO_DATE);
@@ -193,21 +230,24 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             if (km2 == 0 && !waypointResult.Synced)
             {
                 KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting written to false and writing to false");
-                blockEntity.SetWritten(false);
-                blockEntity.SetWriting(false);
+                blockEntity.SetWritten(false, markDirty: false);
+                blockEntity.SetWriting(false, markDirty: false);
+                blockEntity.MarkDirty();
+                stopwatch?.Stop();
+                KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={(mapDB?.KnownMapPieceCount ?? 0)} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
                 return;
             }
 
             if (km2 > 0 && blockEntity.IsAdvanced)
             {
                 KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting written to true");
-                blockEntity.SetWritten(true);
+                blockEntity.SetWritten(true, markDirty: false);
                 KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_MAP_UPDATED, $"{km2:F1}");
             }
             if (waypointResult.Synced)
             {
                 KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting written to true");
-                blockEntity.SetWritten(true);
+                blockEntity.SetWritten(true, markDirty: false);
                 if (waypointResult.Added > 0)
                 {
                     KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_WAYPOINTS_ADDED, waypointResult.Added.ToString());
@@ -222,9 +262,12 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 }
             }
             KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting writing to false");
-            blockEntity.SetWriting(false);
-            blockEntity.UpdateMapWaypointCount(mapDB.GetSharedWaypointsCount());
-            blockEntity.SetPalantirWaypointPositions(mapDB.GetPalantirWaypointPositions());
+            blockEntity.SetWriting(false, markDirty: false);
+            blockEntity.UpdateMapWaypointCount(mapDB.GetSharedWaypointsCount(), markDirty: false);
+            blockEntity.SetPalantirWaypointPositions(mapDB.GetPalantirWaypointPositions(), markDirty: false);
+            blockEntity.MarkDirty();
+            stopwatch?.Stop();
+            KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={(mapDB?.KnownMapPieceCount ?? 0)} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
         }
 
 		public void WipeTableMap(Block block, IPlayer byPlayer, BlockEntityCartographyTable blockEntity)
@@ -344,15 +387,27 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             blockEntity.SetWriting(true);
             KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, forPlayer, CartographyTableLangCodes.SESSION_STARTED);
 
-            Dictionary<FastVec2i, MapPieceDB> newMapPiecesForPlayer = [];
             ServerMapDB mapDB = GetBlockMapDB(block.Id.ToString());
+
+            // Stage 2: fetch the pieces to download in pages from the database while
+            // the session runs. The previous code loaded every piece the player has
+            // not downloaded yet into memory here, which on a large table (450k+
+            // pieces) stalled the server for the duration of a full-database read
+            // and allocated over a gigabyte of RAM at session start.
+            MapTransferSession session;
             if (blockEntity.IsAdvanced)
             {
-                // TODO start the session with a list of the current player's chunk ids, and exclude them from the download
-                newMapPiecesForPlayer = mapDB.GetNewMapPiecesForPlayer(forPlayer);
+                ServerMapDB db = mapDB;
+                IPlayer player = forPlayer;
+                MapPiecePageFetcher pageFetcher = (lastPosition, limit) => db.GetNewMapPiecesForPlayerPage(player, lastPosition, limit);
+                WaypointSyncResult waypointSyncResult = Settings.WaypointDownload ? serverWaypointManager.UpdatePlayerWaypoints(forPlayer, blockEntity, mapDB) : new WaypointSyncResult(0,0,0,0);
+                session = new MapTransferSession(forPlayer, block, blockPos, action, world, CoreServerAPI, pageFetcher, MapTransferSession.DefaultPageSize, waypointSyncResult, mapDB);
             }
-            WaypointSyncResult waypointSyncResult = Settings.WaypointDownload ? serverWaypointManager.UpdatePlayerWaypoints(forPlayer, blockEntity, mapDB) : new WaypointSyncResult(0,0,0,0);
-            MapTransferSession session = new(forPlayer, block, blockPos, action, world, newMapPiecesForPlayer, CoreServerAPI, waypointSyncResult, mapDB);
+            else
+            {
+                WaypointSyncResult waypointSyncResult = Settings.WaypointDownload ? serverWaypointManager.UpdatePlayerWaypoints(forPlayer, blockEntity, mapDB) : new WaypointSyncResult(0,0,0,0);
+                session = new MapTransferSession(forPlayer, block, blockPos, action, world, [], CoreServerAPI, waypointSyncResult, mapDB);
+            }
             activeSessions.Add(sessionId, session);
             session.SendFirstBatch();
             return true;
@@ -405,8 +460,10 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
         internal void CleanupPlayerSessions(IServerPlayer player)
         {
+            // Session keys are "<blockId><playerUID>", so match by suffix. (The previous
+            // exact comparison never matched and leaked sessions of disconnected players.)
             var sessionKeysToRemove = activeSessions.Keys
-                .Where(key => key == player.PlayerUID)
+                .Where(key => key.EndsWith(player.PlayerUID))
                 .ToList();
             
             foreach (var key in sessionKeysToRemove)

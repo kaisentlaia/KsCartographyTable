@@ -56,7 +56,14 @@ public class FakeServerWorldAccessor(string fakeSavegameIdentifier, IBlockAccess
 
     public ILogger Logger => Substitute.For<ILogger>();
 
-    public EnumAppSide Side => throw new NotImplementedException();
+    /// <summary>
+    /// Monotonic test clock (transfers pace themselves with World.ElapsedMilliseconds,
+    /// so a throwing placeholder breaks every transfer session test).
+    /// </summary>
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    public long ElapsedMilliseconds => clock.ElapsedMilliseconds;
+
+    public EnumAppSide Side => EnumAppSide.Server;
 
     private readonly IBlockAccessor blockAccessor = fakeBlockAccessor;
     public IBlockAccessor BlockAccessor { get { return blockAccessor; } }
@@ -70,8 +77,6 @@ public class FakeServerWorldAccessor(string fakeSavegameIdentifier, IBlockAccess
     public CollisionTester CollisionTester => Substitute.For<CollisionTester>();
 
     public Random Rand => Substitute.For<Random>();
-
-    public long ElapsedMilliseconds => throw new NotImplementedException();
 
     public List<CollectibleObject> Collectibles => Substitute.For<List<CollectibleObject>>();
 

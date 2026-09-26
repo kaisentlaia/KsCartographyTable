@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using NSubstitute;
 using Vintagestory.API.Common;
 using Vintagestory.API.Common.Entities;
@@ -70,7 +71,9 @@ public class FakeCoreServerApi : ICoreServerAPI
 
     public string GetOrCreateDataPath(string foldername)
     {
-        return @"C:\Users\Kaisentlaia\AppData\Roaming\VintagestoryData";
+        string path = Path.Combine(TestContext.CurrentContext.WorkDirectory, foldername);
+        Directory.CreateDirectory(path);
+        return path;
     }
 
     public void HandleCommand(IServerPlayer player, string message)

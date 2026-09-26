@@ -89,10 +89,15 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
         public void RegisterChannels()
         {
             CoreClientAPI.Network.RegisterChannel(CartographyTableConstants.CHANNEL_UPLOAD_TO_SERVER)
-                .RegisterMessageType<MapSyncPacket>();
+                .RegisterMessageType<MapSyncPacket>()
+                // Stage 2: upload acks sent by the server when it absorbed a batch.
+                .RegisterMessageType<MapTransferAckPacket>()
+                .SetMessageHandler<MapTransferAckPacket>(OnUploadAck);
 
             CoreClientAPI.Network.RegisterChannel(CartographyTableConstants.CHANNEL_DOWNLOAD_TO_CLIENT)
                 .RegisterMessageType<MapSyncPacket>()
+                // Stage 2: download acks sent by this client after absorbing a batch.
+                .RegisterMessageType<MapTransferAckPacket>()
                 .SetMessageHandler<MapSyncPacket>(OnMapDownloadRequest);
 
             if (KsCartographyTableModSystem.ModCompatibilityManager.IsPalantirEnabled)
@@ -113,12 +118,28 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
         public void OnMapDownloadRequest(MapSyncPacket packet)
         {
             IClientPlayer currentPlayer = CoreClientAPI.World.Player;
+            var stopwatch = Settings.VerboseDebug ? System.Diagnostics.Stopwatch.StartNew() : null;
             playerMapManager.UpdateMap(packet);
+            stopwatch?.Stop();
+            if (stopwatch != null)
+            {
+                KsCartographyTableModSystem.DebugLog(CoreClientAPI,
+                    $"[KCT Perf] Download batch applied: pieces={packet.Pieces.Count} writeMs={stopwatch.Elapsed.TotalMilliseconds:F1}");
+            }
             if (!downloadedChunks.ContainsKey(currentPlayer.PlayerUID))
             {
                 downloadedChunks[currentPlayer.PlayerUID] = 0;
             }
             downloadedChunks[currentPlayer.PlayerUID] += packet.Pieces.Count;
+
+            // Stage 2: acknowledge the batch after it was written to the local map
+            // database, so the server sends the next batch only once this one was
+            // absorbed (true backpressure, paced by this client).
+            if (packet.RequestAck)
+            {
+                CoreClientAPI.Network.GetChannel(CartographyTableConstants.CHANNEL_DOWNLOAD_TO_CLIENT)
+                    .SendPacket(new MapTransferAckPacket(packet.BlockId, packet.Pieces.Count));
+            }
 
             if (!packet.IsFinalBatch) return;
 
@@ -210,11 +231,16 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
             }
             KsCartographyTableModSystem.ShowChatMessage(CoreClientAPI, byPlayer, CartographyTableLangCodes.SESSION_STARTED);
             KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"starting new session");
-            MapTransferSession session = new(byPlayer, block, blockPos, action, world, playerMapManager.GetNewMapPieces(blockEntity), CoreClientAPI);
+
+            // Stage 2: fetch the pieces to upload in pages from the local map database
+            // while the session runs, instead of loading them all into memory upfront.
+            List<FastVec2i> missingPositions = playerMapManager.GetMissingMapPiecePositions(blockEntity);
+            MapTransferSession session = new(byPlayer, block, blockPos, action, world, CoreClientAPI,
+                (lastPosition, limit) => playerMapManager.GetPageFromSortedPositions(missingPositions, lastPosition, limit));
             activeSessions.Add(sessionId, session);
             blockEntity.SetWriting(true);
             session.SendFirstBatch();
-            return true; 
+            return true;
         }
 
         internal bool ContinueCartographyUploadSession(IPlayer byPlayer, float secondsUsed, Block block)
@@ -250,6 +276,20 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
             }
             blockEntity.SetWriting(false);
             blockEntity.ClearRecentInteraction(byPlayer);
+        }
+
+        /// <summary>
+        /// Stage 2: the server confirmed it absorbed an upload batch. Drives the next
+        /// batch immediately, so uploads run as fast as the server can process them
+        /// instead of crawling at a fixed timer pace.
+        /// </summary>
+        public void OnUploadAck(MapTransferAckPacket ack)
+        {
+            string sessionId = ack.BlockId + CoreClientAPI.World.Player.PlayerUID;
+            if (activeSessions.TryGetValue(sessionId, out MapTransferSession session))
+            {
+                session.OnAckReceived();
+            }
         }
 
         public void Dispose()

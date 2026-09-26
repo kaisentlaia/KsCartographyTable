@@ -1,0 +1,74 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net10.0</TargetFramework>
+        <LangVersion>latest</LangVersion>
+        <IsPackable>false</IsPackable>
+        <!--
+            Like the test project, the benchmark proxies IPlayer with NSubstitute, so it
+            needs the game's InternalsVisibleTo("VSTests") grant to reach the internal
+            IPlayer.IsInInteractionRangeOf(BlockPos, float) member of 1.22.7.
+        -->
+        <AssemblyName>VSTests</AssemblyName>
+        <RootNamespace>KsCartographyTable.Benchmarks</RootNamespace>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="NSubstitute" Version="5.3.0" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <!--
+            Shared fake from the test project: IPlayer can only be implemented by code
+            in an assembly the game's InternalsVisibleTo("VSTests") grant covers, and
+            NSubstitute's Castle proxies cannot implement its internal member at all.
+        -->
+        <Compile Include="..\KsCartographyTable.Tests\Fakes\FakePlayer.cs" Link="Fakes\FakePlayer.cs" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\KsCartographyTable\KsCartographyTable.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Reference Include="VintagestoryAPI">
+            <HintPath>$(VINTAGE_STORY)/VintagestoryAPI.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <Reference Include="VSSurvivalMod">
+            <HintPath>$(VINTAGE_STORY)/Mods/VSSurvivalMod.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <Reference Include="VSEssentials">
+            <HintPath>$(VINTAGE_STORY)/Mods/VSEssentials.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <Reference Include="VSCreativeMod">
+            <HintPath>$(VINTAGE_STORY)/Mods/VSCreativeMod.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <Reference Include="protobuf-net">
+            <HintPath>$(VINTAGE_STORY)\Lib\protobuf-net.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <Reference Include="Newtonsoft.Json">
+            <HintPath>$(VINTAGE_STORY)\Lib\Newtonsoft.Json.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <Reference Include="Microsoft.Data.Sqlite">
+            <HintPath>$(VINTAGE_STORY)\Lib\Microsoft.Data.Sqlite.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <Reference Include="SQLitePCLRaw.batteries_v2">
+            <HintPath>$(VINTAGE_STORY)\Lib\SQLitePCLRaw.batteries_v2.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <Reference Include="SQLitePCLRaw.provider.e_sqlite3">
+            <HintPath>$(VINTAGE_STORY)\Lib\SQLitePCLRaw.provider.e_sqlite3.dll</HintPath>
+            <Private>true</Private>
+        </Reference>
+        <None Include="$(VINTAGE_STORY)\Lib\libe_sqlite3.so" CopyToOutputDirectory="PreserveNewest" Link="libe_sqlite3.so" />
+    </ItemGroup>
+
+</Project>

@@ -31,6 +31,15 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
 		[ProtoMember(6)]
 		public bool IncludeWaypoints { get; set; }
+
+		/// <summary>
+		/// Stage 2: set by the sending side of a transfer session (2.0.6+) to request an
+		/// ack of this batch from the receiver. Older peers ignore this unknown field,
+		/// never ack, and the sender falls back to timer pacing. Never set on final
+		/// batches (they end the session, nothing follows to pace).
+		/// </summary>
+		[ProtoMember(7)]
+		public bool RequestAck { get; set; }
 		public MapSyncPacket() { }
 
 		public MapSyncPacket(Dictionary<FastVec2i, MapPieceDB> pieces, Block block, BlockPos blockPos) 
@@ -57,8 +66,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 	public class ServerMapDB : MapDB
 	{
 		SqliteCommand getAllMapPiecesCmd;
+		SqliteCommand getAllMapPieceIdsCmd;
 		SqliteCommand setPlayerExploredMapPieceCmd;
 		SqliteCommand getNewMapPiecesForPlayerCmd;
+		SqliteCommand getNewMapPiecesForPlayerPageCmd;
 		SqliteCommand getMapPieceWithPosCmd;
 		SqliteCommand createWaypointsCmd;
 		SqliteCommand updateWaypointsCmd;
@@ -70,6 +81,17 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		SqliteCommand getDeletedWaypointsForPlayerCmd;
 		SqliteCommand getWaypointsToDeleteCmd;
 		ICoreAPI coreApi;
+
+		/// <summary>
+		/// Server-side in-memory cache of every map piece id (chunk index) currently stored
+		/// in the mappiece table. Loaded once when the database is opened and then maintained
+		/// incrementally, so that upload handling does not need to re-scan the whole table
+		/// after every packet.
+		/// </summary>
+		readonly HashSet<ulong> knownMapPieceIds = [];
+
+		public int KnownMapPieceCount => knownMapPieceIds.Count;
+
 		public ServerMapDB(ICoreAPI coreApi) : base(coreApi.World.Logger)
 		{
 			this.coreApi = coreApi;
@@ -80,23 +102,80 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			// TODO error if not server
 			base.OnOpened();
 
+			// Covering index for id enumerations ("SELECT position FROM mappiece").
+			// Without it, SQLite must read every map piece data page of a potentially
+			// multi-gigabyte table just to list positions: on a large production table
+			// this froze the server main thread for ~28 seconds ("A tick took 27972ms")
+			// on the first table touch after every restart. The index is a few MB and
+			// makes the id cache load a sub-second index scan. It is created here (not
+			// in CreateTablesIfNotExists) so it is also added to existing databases; the
+			// first open of a large existing table pays a one-time index build.
+			if (coreApi.Side == EnumAppSide.Server)
+			{
+				using SqliteCommand createPositionIndexCmd = sqliteConn.CreateCommand();
+				createPositionIndexCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_mappiece_position ON mappiece(position);";
+				createPositionIndexCmd.ExecuteNonQuery();
+			}
+			else
+			{
+				// Client side: PlayerMapDbReader opens the player's own (game-owned)
+				// map database. The same covering index makes the upload session-start
+				// id scan fast (the game's own map writes maintain it transparently).
+				// Best effort: if the database is locked or read-only, keep the slow
+				// scan instead of failing.
+				try
+				{
+					using SqliteCommand createPositionIndexCmd = sqliteConn.CreateCommand();
+					createPositionIndexCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_mappiece_position ON mappiece(position);";
+					createPositionIndexCmd.ExecuteNonQuery();
+				}
+				catch (Exception ex)
+				{
+					coreApi.Logger.Debug($"{CartographyTableConstants.MAP_EVENT} Could not create the mappiece position index on the local map database ({ex.Message}), falling back to the slow id scan");
+				}
+			}
+
 			getAllMapPiecesCmd = sqliteConn.CreateCommand();
 			getAllMapPiecesCmd.CommandText = "SELECT position, data FROM mappiece";
 			getAllMapPiecesCmd.Prepare();
+
+			// Position-only enumeration: callers that only need ids must not load every
+			// map piece data blob just to throw it away again.
+			getAllMapPieceIdsCmd = sqliteConn.CreateCommand();
+			getAllMapPieceIdsCmd.CommandText = "SELECT position FROM mappiece";
+			getAllMapPieceIdsCmd.Prepare();
 
 			getMapPieceWithPosCmd = sqliteConn.CreateCommand();
 			getMapPieceWithPosCmd.CommandText = "SELECT position, data FROM mappiece WHERE position=@pos";
 			getMapPieceWithPosCmd.Parameters.Add("@pos", SqliteType.Integer, 1);
 			getMapPieceWithPosCmd.Prepare();
 
-
 			if (coreApi.Side == EnumAppSide.Server)
 			{
+				// Load the id cache once, when the database is opened. Never inside the
+				// per-packet upload path.
+				LoadKnownMapPieceIds();
+
 				setPlayerExploredMapPieceCmd = sqliteConn.CreateCommand();
 				setPlayerExploredMapPieceCmd.CommandText = "INSERT OR IGNORE INTO playerchunkmapping (position, playerId) VALUES (@pos, @uid)";
 				setPlayerExploredMapPieceCmd.Parameters.Add("@uid", SqliteType.Text);
 				setPlayerExploredMapPieceCmd.Parameters.Add("@pos", SqliteType.Integer, 1);
 				setPlayerExploredMapPieceCmd.Prepare();
+
+				// Stage 2: keyset-paged variant of the new-pieces query, so a download
+				// session never has to load all unmapped pieces into memory at once.
+				getNewMapPiecesForPlayerPageCmd = sqliteConn.CreateCommand();
+				getNewMapPiecesForPlayerPageCmd.CommandText = @"
+                    SELECT m.position, m.data
+                    FROM mappiece m
+                    LEFT JOIN playerchunkmapping p ON m.position = p.position AND p.playerId = @uid
+                    WHERE p.playerId IS NULL AND m.position > @lastPos AND m.data IS NOT NULL
+                    ORDER BY m.position
+                    LIMIT @limit";
+				getNewMapPiecesForPlayerPageCmd.Parameters.Add("@uid", SqliteType.Text);
+				getNewMapPiecesForPlayerPageCmd.Parameters.Add("@lastPos", SqliteType.Integer, 1);
+				getNewMapPiecesForPlayerPageCmd.Parameters.Add("@limit", SqliteType.Integer, 1);
+				getNewMapPiecesForPlayerPageCmd.Prepare();
 
 				getNewMapPiecesForPlayerCmd = sqliteConn.CreateCommand();
 				getNewMapPiecesForPlayerCmd.CommandText = @"
@@ -243,18 +322,36 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		public Dictionary<FastVec2i, MapPieceDB> GetMapPiecesFromPositions(List<FastVec2i> chunkCoords)
 		{
 			Dictionary<FastVec2i, MapPieceDB> pieces = new Dictionary<FastVec2i, MapPieceDB>();
-			for (int i = 0; i < chunkCoords.Count; i++)
+			if (chunkCoords == null || chunkCoords.Count == 0)
 			{
-				getMapPieceWithPosCmd.Parameters["@pos"].Value = chunkCoords[i].ToChunkIndex();
-				using SqliteDataReader sqliteDataReader = getMapPieceWithPosCmd.ExecuteReader();
+				return pieces;
+			}
+
+			// Batched lookup: one query per group of positions instead of one query per
+			// position. Callers can pass hundreds of thousands of positions (e.g. the
+			// client preparing an upload of a fully explored map).
+			const int maxParametersPerQuery = 256;
+			for (int offset = 0; offset < chunkCoords.Count; offset += maxParametersPerQuery)
+			{
+				int count = Math.Min(maxParametersPerQuery, chunkCoords.Count - offset);
+				var parameters = new string[count];
+				using SqliteCommand cmd = sqliteConn.CreateCommand();
+				for (int i = 0; i < count; i++)
+				{
+					parameters[i] = "@pos" + i;
+					cmd.Parameters.AddWithValue(parameters[i], chunkCoords[offset + i].ToChunkIndex());
+				}
+				cmd.CommandText = $"SELECT position, data FROM mappiece WHERE position IN ({string.Join(",", parameters)})";
+
+				using SqliteDataReader sqliteDataReader = cmd.ExecuteReader();
 				while (sqliteDataReader.Read())
 				{
 					object data = sqliteDataReader["data"];
 					ulong chunkId = Convert.ToUInt64(sqliteDataReader["position"]);
-                    if (data == null || data == DBNull.Value) continue;
+					if (data == null || data == DBNull.Value) continue;
 
-                    if (data is not byte[] bytes)
-                        continue;
+					if (data is not byte[] bytes)
+						continue;
 
 					pieces.Add(ChunkIdToFastVect2i(chunkId), SerializerUtil.Deserialize<MapPieceDB>(bytes));
 				}
@@ -263,10 +360,49 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			return pieces;
 		}
 
+		/// <summary>
+		/// Loads all existing map piece ids into the in-memory id cache. Only run once,
+		/// when the database is opened (or after a repair/wipe). Never call this from the
+		/// per-packet upload path.
+		/// </summary>
+		private void LoadKnownMapPieceIds()
+		{
+			knownMapPieceIds.Clear();
+			using var reader = getAllMapPieceIdsCmd.ExecuteReader();
+			while (reader.Read())
+			{
+				knownMapPieceIds.Add(Convert.ToUInt64(reader["position"]));
+			}
+			KsCartographyTableModSystem.DebugLog(coreApi, $"Loaded {knownMapPieceIds.Count} existing map piece ids into id cache");
+		}
+
+		/// <summary>
+		/// Registers the given positions in the in-memory id cache. Only call this after the
+		/// pieces were successfully committed to the database (SetMapPieces commits as a
+		/// single transaction, so a returning call means the whole batch succeeded).
+		/// </summary>
+		public void RegisterMapPieces(IEnumerable<FastVec2i> positions)
+		{
+			foreach (FastVec2i position in positions)
+			{
+				knownMapPieceIds.Add(position.ToChunkIndex());
+			}
+		}
+
+		/// <summary>
+		/// Snapshot of the ids currently known to be stored in the database, without
+		/// touching SQLite. Used to refresh the block entity state once per upload session
+		/// instead of after every packet.
+		/// </summary>
+		public List<ulong> GetKnownMapPieceIds()
+		{
+			return [.. knownMapPieceIds];
+		}
+
 		public List<FastVec2i> GetAllMapPiecesIds()
 		{
 			var ids = new List<FastVec2i>();
-			using var sqlite_datareader = getAllMapPiecesCmd.ExecuteReader();
+			using var sqlite_datareader = getAllMapPieceIdsCmd.ExecuteReader();
 			while (sqlite_datareader.Read())
 			{
 				ulong chunkId = Convert.ToUInt64(sqlite_datareader["position"]);
@@ -319,6 +455,41 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			}
 
 			return pieces;
+		}
+
+		/// <summary>
+		/// Stage 2: keyset-paged variant of GetNewMapPiecesForPlayer. Returns at most
+		/// <paramref name="limit"/> pieces the player has not yet downloaded, ordered
+		/// by position, starting after <paramref name="lastPosition"/>. Download
+		/// sessions call this repeatedly while the transfer runs instead of loading
+		/// every unmapped piece into memory at session start. Sent pieces are recorded
+		/// in playerchunkmapping as usual, so interrupted transfers resume where they
+		/// stopped without any extra state.
+		/// </summary>
+		public MapPiecePage GetNewMapPiecesForPlayerPage(IPlayer player, ulong lastPosition, int limit)
+		{
+			Dictionary<FastVec2i, MapPieceDB> pieces = [];
+			ulong lastChunkId = lastPosition;
+			int rows = 0;
+
+			getNewMapPiecesForPlayerPageCmd.Parameters["@uid"].Value = player.PlayerUID;
+			getNewMapPiecesForPlayerPageCmd.Parameters["@lastPos"].Value = lastPosition;
+			getNewMapPiecesForPlayerPageCmd.Parameters["@limit"].Value = limit;
+			using (var reader = getNewMapPiecesForPlayerPageCmd.ExecuteReader())
+			{
+				while (reader.Read())
+				{
+					ulong chunkId = Convert.ToUInt64(reader["position"]);
+					object data = reader["data"];
+					if (data == null) continue;
+
+					pieces[ChunkIdToFastVect2i(chunkId)] = SerializerUtil.Deserialize<MapPieceDB>(data as byte[]);
+					lastChunkId = chunkId;
+					rows++;
+				}
+			}
+
+			return new MapPiecePage(pieces, lastChunkId, hasMore: rows == limit);
 		}
 
 		public void CreateWaypoints(List<CartographyWaypoint> waypoints)
@@ -509,6 +680,12 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		{
 			Purge();
 
+			// Keep the in-memory id cache consistent with the wiped table.
+			if (coreApi.Side == EnumAppSide.Server)
+			{
+				knownMapPieceIds.Clear();
+			}
+
 			using SqliteCommand sqliteCommand1 = sqliteConn.CreateCommand();
 			sqliteCommand1.CommandText = "delete FROM playerchunkmapping";
 			sqliteCommand1.ExecuteNonQuery();
@@ -594,8 +771,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		private void DisposeAllCmds()
 		{			
 			getAllMapPiecesCmd?.Dispose();
+			getAllMapPieceIdsCmd?.Dispose();
 			setPlayerExploredMapPieceCmd?.Dispose();
 			getNewMapPiecesForPlayerCmd?.Dispose();
+			getNewMapPiecesForPlayerPageCmd?.Dispose();
 			getMapPieceWithPosCmd?.Dispose();
 			createWaypointsCmd?.Dispose();
 			updateWaypointsCmd?.Dispose();
