@@ -200,7 +200,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 remainingBatches = MapBatcher.BuildBatches(
                     MapPieces,
                     Settings.ChunksPerPacket,
-                    Settings.TargetPacketBytes,
+                    EffectiveTargetPacketBytes(),
                     OnOversizedPiece);
             }
 
@@ -305,6 +305,14 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         /// <summary>
         /// Lazily fetches the next page and queues its batches. Returns true if batches
         /// are available afterwards.
+        ///
+        /// Paged sessions batch by the serialized byte budget only: a piece-count
+        /// limit can never make packets safe (map pieces vary hugely in size - that
+        /// was the original "too large packet" bug) and, with byte-aware batching in
+        /// place, it can only throttle transfers (a leftover ChunksPerPacket=1 from
+        /// 2.0.4-era crash workarounds turned into one piece per batch, i.e. ~100
+        /// minutes for a large download). A page holds at most PageSize pieces
+        /// anyway, so batches stay bounded by the byte budget.
         /// </summary>
         private bool TryFillNextPage()
         {
@@ -331,7 +339,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
                 if (page.Pieces.Count > 0)
                 {
-                    foreach (var batch in MapBatcher.BuildBatches(page.Pieces, Settings.ChunksPerPacket, Settings.TargetPacketBytes, OnOversizedPiece))
+                    foreach (var batch in MapBatcher.BuildBatches(page.Pieces, int.MaxValue, EffectiveTargetPacketBytes(), OnOversizedPiece))
                     {
                         remainingBatches.Enqueue(batch);
                     }
@@ -344,6 +352,18 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
 
             return remainingBatches.Count > 0;
+        }
+
+        /// <summary>
+        /// The byte budget for one batch: the configured TargetPacketBytes, clamped
+        /// below the vanilla survival-mode hard limit of 1,000,000 bytes per network
+        /// packet (with framing headroom), so even a misconfigured value cannot
+        /// produce disconnect-inducing packets.
+        /// </summary>
+        private static int EffectiveTargetPacketBytes()
+        {
+            const int maxSafePacketBytes = 950_000;
+            return Math.Min(Settings.TargetPacketBytes, maxSafePacketBytes);
         }
 
         public bool SendFinalBatch()
@@ -401,7 +421,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         private void OnOversizedPiece(FastVec2i position, int bytes)
         {
-            Api?.Logger.Warning($"{CartographyTableConstants.MAP_EVENT} Single map piece at {position.X},{position.Y} serializes to {bytes} bytes, above the {Settings.TargetPacketBytes} byte packet budget; sending it in its own packet");
+            Api?.Logger.Warning($"{CartographyTableConstants.MAP_EVENT} Single map piece at {position.X},{position.Y} serializes to {bytes} bytes, above the {EffectiveTargetPacketBytes()} byte packet budget; sending it in its own packet");
         }
 
         private double NowSeconds(double fallbackSeconds)

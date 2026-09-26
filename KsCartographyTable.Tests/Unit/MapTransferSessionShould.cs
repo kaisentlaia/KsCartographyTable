@@ -150,16 +150,16 @@ public class MapTransferSessionShould
 
         MapTransferSession session = NewPagedSession(fetcher, pageSize: 100);
 
-        bool alive = session.SendFirstBatch();
-        Assert.That(alive, Is.True, "empty page with progress must not end the session");
+        session.SendFirstBatch();
         int guard = 0;
+        bool alive = true;
         while (alive && guard++ < 100)
         {
             alive = session.SendNextBatch();
         }
 
+        Assert.That(session.SentChunkCount, Is.EqualTo(50), "empty pages with progress must be skipped and later pages delivered");
         Assert.That(session.IsComplete, Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(50));
     }
 
     [Test]
@@ -193,52 +193,59 @@ public class MapTransferSessionShould
     [Test]
     public void DriveBatchesWithAcksInsteadOfTheTimer()
     {
-        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(300)), pageSize: 300);
+        // Three pages of 300 pieces; with byte-only batching each page is one batch.
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(900)), pageSize: 300);
 
         session.SendFirstBatch();          // first batch sent, awaiting ack
         Assert.That(session.IsAwaitingAck, Is.True);
+        Assert.That(session.SentChunkCount, Is.EqualTo(300));
 
         AdvanceClockMs(1_000);             // within the ack timeout
         Assert.That(session.TrySendNextBatch(1.0), Is.True, "must wait for the ack instead of sending");
-        Assert.That(session.SentChunkCount, Is.EqualTo(25), "exactly one batch (25 pieces) may be in flight");
+        Assert.That(session.SentChunkCount, Is.EqualTo(300), "exactly one batch may be in flight");
 
         session.OnAckReceived();          // the peer absorbed the batch
-        Assert.That(session.SentChunkCount, Is.EqualTo(50), "the ack must drive the next batch immediately");
+        Assert.That(session.SentChunkCount, Is.EqualTo(600), "the ack must drive the next batch immediately");
         Assert.That(session.IsAwaitingAck, Is.True, "the ack-driven batch is itself awaiting its own ack");
     }
 
     [Test]
     public void FallBackToTimerPacingWhenThePeerNeverAcks()
     {
-        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(300)), pageSize: 300);
+        // Four pages of 300 pieces so the paced sends never reach the final batch.
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(1200)), pageSize: 300);
 
         session.SendFirstBatch();          // awaiting ack (an old-version peer never acks)
         Assert.That(session.IsAwaitingAck, Is.True);
+        Assert.That(session.SentChunkCount, Is.EqualTo(300));
 
         AdvanceClockMs(1_000);             // within the ack timeout: wait
         Assert.That(session.TrySendNextBatch(1.0), Is.True);
         Assert.That(session.IsAwaitingAck, Is.True);
+        Assert.That(session.SentChunkCount, Is.EqualTo(300));
 
         AdvanceClockMs(4_000);             // beyond the ack timeout: fall back to timer pacing
         Assert.That(session.TrySendNextBatch(5.0), Is.True);
         Assert.That(session.IsAckFlowBroken, Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(50), "the fallback send goes out immediately");
+        Assert.That(session.SentChunkCount, Is.EqualTo(600), "the fallback send goes out immediately");
 
         AdvanceClockMs(100);               // still inside PacketDelay (0.2s)
         Assert.That(session.TrySendNextBatch(5.1), Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(50));
+        Assert.That(session.SentChunkCount, Is.EqualTo(600));
 
         AdvanceClockMs(200);               // PacketDelay elapsed
         Assert.That(session.TrySendNextBatch(5.3), Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(75));
+        Assert.That(session.SentChunkCount, Is.EqualTo(900));
     }
 
     [Test]
     public void KeepOneBatchInFlightAtMost()
     {
-        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(600)), pageSize: 600);
+        // Six pages of 100 pieces (one batch per page) with a window of one.
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(600)), pageSize: 100);
 
         session.SendFirstBatch();
+        Assert.That(session.SentChunkCount, Is.EqualTo(100));
 
         // However often the interaction loop ticks, only an ack may release the next batch.
         for (int i = 0; i < 15; i++)
@@ -247,7 +254,7 @@ public class MapTransferSessionShould
             session.TrySendNextBatch(clockMilliseconds / 1000.0);
         }
 
-        Assert.That(session.SentChunkCount, Is.EqualTo(25), "no batch beyond the first may be in flight without an ack");
+        Assert.That(session.SentChunkCount, Is.EqualTo(100), "no batch beyond the first may be in flight without an ack");
     }
 
     [Test]
@@ -255,11 +262,12 @@ public class MapTransferSessionShould
     {
         Settings.MaxInFlightPackets = 3;
 
-        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(1200)), pageSize: 1200);
+        // Twelve pages of 100 pieces (one batch per page).
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(1200)), pageSize: 100);
 
-        // The initial send fills the whole in-flight window (3 batches of 25 pieces).
+        // The initial send fills the whole in-flight window (3 batches of 100 pieces).
         session.SendFirstBatch();
-        Assert.That(session.SentChunkCount, Is.EqualTo(75));
+        Assert.That(session.SentChunkCount, Is.EqualTo(300));
         Assert.That(session.UnackedBatches, Is.EqualTo(3));
 
         // Interaction loop ticks do not open more slots while the window is full.
@@ -268,15 +276,15 @@ public class MapTransferSessionShould
             AdvanceClockMs(100);
             session.TrySendNextBatch(clockMilliseconds / 1000.0);
         }
-        Assert.That(session.SentChunkCount, Is.EqualTo(75));
+        Assert.That(session.SentChunkCount, Is.EqualTo(300));
 
         // Each ack opens one slot and sends exactly one more batch.
         session.OnAckReceived();
-        Assert.That(session.SentChunkCount, Is.EqualTo(100));
+        Assert.That(session.SentChunkCount, Is.EqualTo(400));
         Assert.That(session.UnackedBatches, Is.EqualTo(3));
 
         session.OnAckReceived();
-        Assert.That(session.SentChunkCount, Is.EqualTo(125));
+        Assert.That(session.SentChunkCount, Is.EqualTo(500));
         Assert.That(session.UnackedBatches, Is.EqualTo(3));
     }
 
@@ -285,12 +293,13 @@ public class MapTransferSessionShould
     {
         Settings.MaxInFlightPackets = 1;
 
-        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(300)), pageSize: 300);
+        // Three pages of 300 pieces, so one acked batch still leaves work pending.
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(900)), pageSize: 300);
 
         session.SendFirstBatch();
         session.OnAckReceived();          // the peer acked once: it is alive, and the
                                           // ack itself already sent the next batch
-        Assert.That(session.SentChunkCount, Is.EqualTo(50));
+        Assert.That(session.SentChunkCount, Is.EqualTo(600));
 
         // The peer is slow: no ack for a long, long time. A slow-but-alive peer must
         // keep the backpressure waiting, never fall back to timer pacing (which would
@@ -298,6 +307,23 @@ public class MapTransferSessionShould
         AdvanceClockMs(60_000);
         Assert.That(session.TrySendNextBatch(clockMilliseconds / 1000.0), Is.True);
         Assert.That(session.IsAckFlowBroken, Is.False);
-        Assert.That(session.SentChunkCount, Is.EqualTo(50), "must keep waiting for the slow peer's ack");
+        Assert.That(session.SentChunkCount, Is.EqualTo(600), "must keep waiting for the slow peer's ack");
+    }
+
+    [Test]
+    public void IgnoreLegacyPieceCountLimitsAndBatchByBytes()
+    {
+        // A leftover ChunksPerPacket=1 from 2.0.4-era crash workarounds must not
+        // collapse paged transfers to one piece per batch.
+        Settings.ChunksPerPacket = 1;
+
+        // Two pages of 300 pieces; with byte-only batching each page is one batch.
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(600)), pageSize: 300);
+
+        session.SendFirstBatch();
+
+        Assert.That(session.SentChunkCount, Is.EqualTo(300), "a whole page below the byte budget is one batch, regardless of ChunksPerPacket");
+        Assert.That(session.UnackedBatches, Is.EqualTo(1));
+        Assert.That(session.IsComplete, Is.False);
     }
 }
