@@ -75,6 +75,77 @@ public static class Program
         }
     }
 
+    /// <summary>
+    /// Demonstrates the covering-index fix: without an index on mappiece(position),
+    /// SQLite reads every map piece data page just to enumerate positions, which froze
+    /// the production server for ~28 seconds at 450k pieces ("A tick took 27972ms").
+    /// </summary>
+    private static void BenchmarkIdScan()
+    {
+        Console.WriteLine();
+        Console.WriteLine("Id enumeration (id cache load after restart / upload session start):");
+        Console.WriteLine($"{"pieces",-10} {"no index (ms)",-14} {"index build (ms)",-17} {"with index (ms)",-17}");
+        Console.WriteLine(new string('-', 62));
+
+        foreach (int size in new[] { 100000, 300000 })
+        {
+            string dbPath = Path.Combine(Path.GetTempPath(), $"kct-bench-idx-{size}-{Guid.NewGuid():N}.db");
+            try
+            {
+                using ServerMapDB mapDB = OpenMapDB(dbPath);
+                for (int uploaded = 0; uploaded < size; uploaded += 10_000)
+                {
+                    Dictionary<FastVec2i, MapPieceDB> chunk = MakePieces(Math.Min(10_000, size - uploaded), uploaded);
+                    mapDB.SetMapPieces(chunk);
+                    mapDB.RegisterMapPieces(chunk.Keys);
+                }
+
+                // Drop the index (created automatically on open since 2.0.7) to
+                // measure the pre-fix full-table scan.
+                using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}"))
+                {
+                    raw.Open();
+                    using var drop = raw.CreateCommand();
+                    drop.CommandText = "DROP INDEX idx_mappiece_position;";
+                    drop.ExecuteNonQuery();
+
+                    var stopwatch = Stopwatch.StartNew();
+                    List<FastVec2i> ids = mapDB.GetAllMapPiecesIds();
+                    stopwatch.Stop();
+                    double noIndexMs = stopwatch.Elapsed.TotalMilliseconds;
+                    AssertIdsComplete(ids, size);
+
+                    stopwatch.Restart();
+                    using var create = raw.CreateCommand();
+                    create.CommandText = "CREATE INDEX idx_mappiece_position ON mappiece(position);";
+                    create.ExecuteNonQuery();
+                    stopwatch.Stop();
+                    double buildMs = stopwatch.Elapsed.TotalMilliseconds;
+
+                    stopwatch.Restart();
+                    ids = mapDB.GetAllMapPiecesIds();
+                    stopwatch.Stop();
+                    double withIndexMs = stopwatch.Elapsed.TotalMilliseconds;
+                    AssertIdsComplete(ids, size);
+
+                    Console.WriteLine($"{size,-10} {noIndexMs,14:F0} {buildMs,17:F0} {withIndexMs,17:F1}");
+                }
+            }
+            finally
+            {
+                if (File.Exists(dbPath)) File.Delete(dbPath);
+            }
+        }
+    }
+
+    private static void AssertIdsComplete(List<FastVec2i> ids, int expectedCount)
+    {
+        if (ids.Count != expectedCount)
+        {
+            throw new InvalidOperationException($"id enumeration incomplete: {ids.Count} != {expectedCount}");
+        }
+    }
+
     public static void Main(string[] args)
     {
         int[] sizes = args.Length > 0 ? args.Select(int.Parse).ToArray() : [1000, 10000, 100000, 300000, 500000];
@@ -99,6 +170,7 @@ public static class Program
 
         BenchmarkBatchBuilding();
         BenchmarkDownloadStart();
+        BenchmarkIdScan();
 
         Console.WriteLine();
         Console.WriteLine("Done.");

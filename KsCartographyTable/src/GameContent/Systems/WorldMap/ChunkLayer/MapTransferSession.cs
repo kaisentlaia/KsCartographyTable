@@ -58,10 +58,13 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         public bool IsComplete { get; set; }
 
-        /// <summary> True while the session is waiting for the ack of the last sent batch. </summary>
-        public bool IsAwaitingAck => awaitingAck;
+        /// <summary> True while batches are in flight awaiting their acks. </summary>
+        public bool IsAwaitingAck => unackedBatches > 0;
 
-        /// <summary> True once the peer failed to ack in time and timer pacing took over. </summary>
+        /// <summary> Number of batches sent but not yet acknowledged. </summary>
+        public int UnackedBatches => unackedBatches;
+
+        /// <summary> True once the peer failed to ack at all and timer pacing took over. </summary>
         public bool IsAckFlowBroken => ackFlowBroken;
 
         private Queue<Dictionary<FastVec2i, MapPieceDB>> remainingBatches;
@@ -70,10 +73,12 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         private readonly bool requestAck;
         private ulong lastPagePosition;
         private bool pagesExhausted;
-        private bool awaitingAck;
+        private int unackedBatches;
+        private bool hasReceivedAck;
         private bool ackFlowBroken;
         private string channel;
         private double lastSendTime;
+        private long? firstSendElapsedMs;
 
         /// <summary>
         /// Creates a session over pieces that are already fully in memory (small sets).
@@ -170,9 +175,19 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             SentChunkCount += packet.Pieces.Count;
             if (packet.RequestAck && !packet.IsFinalBatch)
             {
-                awaitingAck = true;
+                unackedBatches++;
+            }
+            if (firstSendElapsedMs == null && World != null)
+            {
+                firstSendElapsedMs = World.ElapsedMilliseconds;
             }
             lastSendTime = NowSeconds(lastSendTime);
+
+            if (Api != null && Settings.VerboseDebug)
+            {
+                KsCartographyTableModSystem.DebugLog(Api,
+                    $"[KCT Perf] Transfer batch: pieces={packet.Pieces.Count} sentTotal={SentChunkCount} unacked={unackedBatches} pacing={(ackFlowBroken ? "timer" : "ack")} final={packet.IsFinalBatch}");
+            }
         }
 
         public bool SendFirstBatch()
@@ -189,30 +204,43 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                     OnOversizedPiece);
             }
 
-            return SendNextBatch();
+            // Fill the in-flight window: several batches in flight at once make the
+            // transfer throughput-bound instead of latency-bound, while the acks of
+            // the receiving side still pace it (it can never queue more than
+            // Settings.MaxInFlightPackets batches).
+            bool alive = SendNextBatch();
+            while (alive && requestAck && !ackFlowBroken && unackedBatches < Settings.MaxInFlightPackets)
+            {
+                alive = SendNextBatch();
+            }
+            return alive;
         }
 
         /// <summary>
         /// Pacing gate used by the interaction loops. With ack flow, batches are driven
-        /// by OnAckReceived() instead of a timer; this only checks the fallback timeout
-        /// (peer on an older version) and the timer pacing for such peers.
+        /// by OnAckReceived() instead of a timer; this only checks that the in-flight
+        /// window is full (waiting for acks) and the fallback timeout for peers on
+        /// older mod versions that never ack.
         /// </summary>
         public bool TrySendNextBatch(double currentSeconds)
         {
             double nowSeconds = NowSeconds(currentSeconds);
 
-            if (!ackFlowBroken && awaitingAck)
+            if (!ackFlowBroken)
             {
-                if (nowSeconds - lastSendTime < AckFallbackSeconds)
+                if (unackedBatches >= Settings.MaxInFlightPackets)
                 {
-                    return true; // waiting for the ack of the last batch
+                    if (hasReceivedAck || nowSeconds - lastSendTime < AckFallbackSeconds)
+                    {
+                        return true; // in-flight window full, waiting for acks
+                    }
+                    // Not a single ack within the timeout: the peer is an older
+                    // version that never acks. Fall back to timer pacing.
+                    ackFlowBroken = true;
+                    unackedBatches = 0;
                 }
-                // No ack in time: peer is an older version or the ack was lost.
-                ackFlowBroken = true;
-                awaitingAck = false;
             }
-
-            if (ackFlowBroken && nowSeconds - lastSendTime < Settings.PacketDelay)
+            else if (nowSeconds - lastSendTime < Settings.PacketDelay)
             {
                 return true; // timer pacing for non-acking peers
             }
@@ -222,18 +250,36 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         }
 
         /// <summary>
-        /// Called when the receiving side confirmed a batch. Sends the next batch
-        /// immediately, giving the transfer true backpressure: at most one batch is in
-        /// flight, and the receiving side paces the transfer by its own absorb speed.
+        /// Called when the receiving side confirmed a batch. Opens a slot in the
+        /// in-flight window and sends the next batch, giving the transfer true
+        /// backpressure: the receiving side paces the transfer by its own absorb speed.
+        ///
+        /// Once any ack has been received, the session never falls back to timer
+        /// pacing: a slow-but-alive peer simply keeps the window full, which is the
+        /// backpressure working as intended.
         /// </summary>
         public void OnAckReceived()
         {
-            if (!awaitingAck || ackFlowBroken)
+            if (ackFlowBroken)
             {
                 return;
             }
-            awaitingAck = false;
-            SendNextBatch();
+            if (unackedBatches > 0)
+            {
+                unackedBatches--;
+            }
+            hasReceivedAck = true;
+
+            if (Api != null && Settings.VerboseDebug)
+            {
+                KsCartographyTableModSystem.DebugLog(Api,
+                    $"[KCT Perf] Transfer ack: unacked={unackedBatches} sentTotal={SentChunkCount}");
+            }
+
+            if (unackedBatches < Settings.MaxInFlightPackets)
+            {
+                SendNextBatch();
+            }
         }
 
         public bool SendNextBatch()
@@ -329,7 +375,16 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
             SendPacket(packet);
             IsComplete = true;
-            awaitingAck = false;
+            unackedBatches = 0;
+
+            if (Api != null && Settings.VerboseDebug)
+            {
+                long? firstElapsed = firstSendElapsedMs;
+                long? nowElapsed = World?.ElapsedMilliseconds;
+                string duration = firstElapsed != null && nowElapsed != null ? $"{(nowElapsed.Value - firstElapsed.Value)}" : "?";
+                KsCartographyTableModSystem.DebugLog(Api,
+                    $"[KCT Perf] Transfer session complete: sentTotal={SentChunkCount} durationMs={duration} pacing={(ackFlowBroken ? "timer" : "ack")}");
+            }
             return false;
         }
 

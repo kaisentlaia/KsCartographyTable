@@ -102,6 +102,39 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			// TODO error if not server
 			base.OnOpened();
 
+			// Covering index for id enumerations ("SELECT position FROM mappiece").
+			// Without it, SQLite must read every map piece data page of a potentially
+			// multi-gigabyte table just to list positions: on a large production table
+			// this froze the server main thread for ~28 seconds ("A tick took 27972ms")
+			// on the first table touch after every restart. The index is a few MB and
+			// makes the id cache load a sub-second index scan. It is created here (not
+			// in CreateTablesIfNotExists) so it is also added to existing databases; the
+			// first open of a large existing table pays a one-time index build.
+			if (coreApi.Side == EnumAppSide.Server)
+			{
+				using SqliteCommand createPositionIndexCmd = sqliteConn.CreateCommand();
+				createPositionIndexCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_mappiece_position ON mappiece(position);";
+				createPositionIndexCmd.ExecuteNonQuery();
+			}
+			else
+			{
+				// Client side: PlayerMapDbReader opens the player's own (game-owned)
+				// map database. The same covering index makes the upload session-start
+				// id scan fast (the game's own map writes maintain it transparently).
+				// Best effort: if the database is locked or read-only, keep the slow
+				// scan instead of failing.
+				try
+				{
+					using SqliteCommand createPositionIndexCmd = sqliteConn.CreateCommand();
+					createPositionIndexCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_mappiece_position ON mappiece(position);";
+					createPositionIndexCmd.ExecuteNonQuery();
+				}
+				catch (Exception ex)
+				{
+					coreApi.Logger.Debug($"{CartographyTableConstants.MAP_EVENT} Could not create the mappiece position index on the local map database ({ex.Message}), falling back to the slow id scan");
+				}
+			}
+
 			getAllMapPiecesCmd = sqliteConn.CreateCommand();
 			getAllMapPiecesCmd.CommandText = "SELECT position, data FROM mappiece";
 			getAllMapPiecesCmd.Prepare();

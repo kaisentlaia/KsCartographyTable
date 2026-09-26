@@ -7,7 +7,7 @@
     ],
     "description": "Share your map with friends in a vanilla-friendly way!",
     "networkVersion": "2.0.4",
-    "version": "2.0.6",
+    "version": "2.0.7",
     "side" : "Universal",
     "requiredOnClient": true,
     "requiredOnServer": true,

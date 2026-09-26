@@ -36,6 +36,7 @@ public class MapTransferSessionShould
         Settings.ChunksPerPacket = 25;
         Settings.TargetPacketBytes = 524288;
         Settings.PacketDelay = 0.2;
+        Settings.MaxInFlightPackets = 1;
         Settings.VerboseDebug = false;
 
         player = new FakePlayer("sessiontestplayer");
@@ -239,8 +240,7 @@ public class MapTransferSessionShould
 
         session.SendFirstBatch();
 
-        // However often the interaction loop ticks, only an ack may release the next
-        // batch (15 ticks stay well below the 2s ack fallback threshold).
+        // However often the interaction loop ticks, only an ack may release the next batch.
         for (int i = 0; i < 15; i++)
         {
             AdvanceClockMs(100);
@@ -248,5 +248,56 @@ public class MapTransferSessionShould
         }
 
         Assert.That(session.SentChunkCount, Is.EqualTo(25), "no batch beyond the first may be in flight without an ack");
+    }
+
+    [Test]
+    public void FillTheInFlightWindowAndPaceByAcks()
+    {
+        Settings.MaxInFlightPackets = 3;
+
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(1200)), pageSize: 1200);
+
+        // The initial send fills the whole in-flight window (3 batches of 25 pieces).
+        session.SendFirstBatch();
+        Assert.That(session.SentChunkCount, Is.EqualTo(75));
+        Assert.That(session.UnackedBatches, Is.EqualTo(3));
+
+        // Interaction loop ticks do not open more slots while the window is full.
+        for (int i = 0; i < 10; i++)
+        {
+            AdvanceClockMs(100);
+            session.TrySendNextBatch(clockMilliseconds / 1000.0);
+        }
+        Assert.That(session.SentChunkCount, Is.EqualTo(75));
+
+        // Each ack opens one slot and sends exactly one more batch.
+        session.OnAckReceived();
+        Assert.That(session.SentChunkCount, Is.EqualTo(100));
+        Assert.That(session.UnackedBatches, Is.EqualTo(3));
+
+        session.OnAckReceived();
+        Assert.That(session.SentChunkCount, Is.EqualTo(125));
+        Assert.That(session.UnackedBatches, Is.EqualTo(3));
+    }
+
+    [Test]
+    public void NeverFallBackToTimerPacingOnceAnyAckWasReceived()
+    {
+        Settings.MaxInFlightPackets = 1;
+
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(300)), pageSize: 300);
+
+        session.SendFirstBatch();
+        session.OnAckReceived();          // the peer acked once: it is alive, and the
+                                          // ack itself already sent the next batch
+        Assert.That(session.SentChunkCount, Is.EqualTo(50));
+
+        // The peer is slow: no ack for a long, long time. A slow-but-alive peer must
+        // keep the backpressure waiting, never fall back to timer pacing (which would
+        // queue batches faster than the peer can absorb).
+        AdvanceClockMs(60_000);
+        Assert.That(session.TrySendNextBatch(clockMilliseconds / 1000.0), Is.True);
+        Assert.That(session.IsAckFlowBroken, Is.False);
+        Assert.That(session.SentChunkCount, Is.EqualTo(50), "must keep waiting for the slow peer's ack");
     }
 }

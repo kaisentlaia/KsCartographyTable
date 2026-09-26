@@ -118,7 +118,14 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
         public void OnMapDownloadRequest(MapSyncPacket packet)
         {
             IClientPlayer currentPlayer = CoreClientAPI.World.Player;
+            var stopwatch = Settings.VerboseDebug ? System.Diagnostics.Stopwatch.StartNew() : null;
             playerMapManager.UpdateMap(packet);
+            stopwatch?.Stop();
+            if (stopwatch != null)
+            {
+                KsCartographyTableModSystem.DebugLog(CoreClientAPI,
+                    $"[KCT Perf] Download batch applied: pieces={packet.Pieces.Count} writeMs={stopwatch.Elapsed.TotalMilliseconds:F1}");
+            }
             if (!downloadedChunks.ContainsKey(currentPlayer.PlayerUID))
             {
                 downloadedChunks[currentPlayer.PlayerUID] = 0;
