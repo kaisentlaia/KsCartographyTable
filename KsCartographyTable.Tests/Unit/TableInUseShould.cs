@@ -88,6 +88,7 @@ public class TableInUseShould
     {
         var pieces = Enumerable.Range(0, count).ToDictionary(x => new FastVec2i(x, 7), x => new MapPieceDB { Pixels = [x] });
         service.OnMapUploadRequest(player, new MapSyncPacket(pieces, table.Pos, isFinal, null, false));
+        serverApi.FinishMapWork(service);
     }
 
     private static void Hold(FakePlayer player, string itemCode)

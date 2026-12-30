@@ -29,7 +29,9 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
     }
 
     /// <summary>
-    /// Fetches the next page of map pieces after the given keyset cursor position.
+    /// Fetches the next page of map pieces after the given keyset cursor position. Returns
+    /// null if the page is not ready yet: MapTransferSession.OnPageFetched must be called
+    /// with it later.
     /// </summary>
     public delegate MapPiecePage MapPiecePageFetcher(ulong lastPosition, int limit);
 
@@ -44,10 +46,12 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         public CartographyAction Action { get; }
         public IWorldAccessor World { get; }
         public ICoreAPI Api { get; }
-        public WaypointSyncResult WaypointSyncResult { get; }
+        public WaypointSyncResult WaypointSyncResult { get; set; }
         public Dictionary<FastVec2i, MapPieceDB> MapPieces { get; private set; }
-        public ServerMapDB MapDB { get; private set; }
         public int SentChunkCount { get; private set; }
+
+        /// <summary> False while what it needs is still being prepared. </summary>
+        public bool HasStarted => remainingBatches != null;
 
         public bool IsComplete { get; set; }
 
@@ -59,6 +63,9 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         private Queue<Dictionary<FastVec2i, MapPieceDB>> remainingBatches;
         private readonly MapPiecePageFetcher pageFetcher;
+        private readonly Action<Dictionary<FastVec2i, MapPieceDB>> onPiecesSent;
+        private bool isAwaitingPage;
+        private bool endsWhenStarted;
         private readonly int pageSize;
         private readonly bool requestAck;
         private ulong lastPagePosition;
@@ -78,8 +85,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             IWorldAccessor world,
             Dictionary<FastVec2i, MapPieceDB> mapPieces,
             ICoreAPI api,
-            WaypointSyncResult waypointSyncResult = null, // added only for download sessions
-            ServerMapDB mapDB = null // added only for download sessions
+            WaypointSyncResult waypointSyncResult = null // added only for download sessions
         )
         {
             Player = player;
@@ -91,7 +97,6 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             MapPieces = mapPieces;
             channel = action == CartographyAction.DownloadMap ? CartographyTableConstants.CHANNEL_DOWNLOAD_TO_CLIENT : CartographyTableConstants.CHANNEL_UPLOAD_TO_SERVER;
             WaypointSyncResult = waypointSyncResult;
-            MapDB = mapDB;
             SentChunkCount = 0;
             pageFetcher = null;
             pageSize = 0;
@@ -114,7 +119,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             MapPiecePageFetcher pageFetcher,
             int pageSize = DefaultPageSize,
             WaypointSyncResult waypointSyncResult = null,
-            ServerMapDB mapDB = null
+            Action<Dictionary<FastVec2i, MapPieceDB>> onPiecesSent = null
         )
         {
             Player = player;
@@ -126,7 +131,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             MapPieces = null;
             channel = action == CartographyAction.DownloadMap ? CartographyTableConstants.CHANNEL_DOWNLOAD_TO_CLIENT : CartographyTableConstants.CHANNEL_UPLOAD_TO_SERVER;
             WaypointSyncResult = waypointSyncResult;
-            MapDB = mapDB;
+            this.onPiecesSent = onPiecesSent;
             SentChunkCount = 0;
             this.pageFetcher = pageFetcher;
             this.pageSize = Math.Max(1, pageSize);
@@ -155,7 +160,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                     return;
                 }
                 channel.SendPacket(packet, [Player as IServerPlayer]);
-                MapDB?.SetMapPiecesForPlayer(packet.Pieces, Player);
+                if (packet.Pieces.Count > 0)
+                {
+                    onPiecesSent?.Invoke(packet.Pieces);
+                }
             }
             SentChunkCount += packet.Pieces.Count;
             if (packet.RequestAck && !packet.IsFinalBatch)
@@ -177,6 +185,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         public bool SendFirstBatch()
         {
             remainingBatches ??= new Queue<Dictionary<FastVec2i, MapPieceDB>>();
+            if (endsWhenStarted)
+            {
+                return SendFinalBatch();
+            }
 
             if (pageFetcher == null && MapPieces != null)
             {
@@ -193,11 +205,29 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             // the receiving side still pace it (it can never queue more than
             // Settings.MaxInFlightPackets batches).
             bool alive = SendNextBatch();
-            while (alive && requestAck && unackedBatches < Settings.MaxInFlightPackets)
+            while (alive && requestAck && !isAwaitingPage && unackedBatches < Settings.MaxInFlightPackets)
             {
                 alive = SendNextBatch();
             }
             return alive;
+        }
+
+        /// <summary>
+        /// Delivers a page that was not ready when it was requested, and sends as many of
+        /// its batches as fit in the in-flight window.
+        /// </summary>
+        public void OnPageFetched(MapPiecePage page)
+        {
+            isAwaitingPage = false;
+            if (IsComplete)
+            {
+                return;
+            }
+            QueuePage(page);
+            while (!IsComplete && !isAwaitingPage && unackedBatches < Settings.MaxInFlightPackets)
+            {
+                SendNextBatch();
+            }
         }
 
         /// <summary>
@@ -241,9 +271,13 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         public bool SendNextBatch()
         {
+            if (remainingBatches == null)
+            {
+                return true; // not started yet
+            }
             if (remainingBatches.Count == 0 && !TryFillNextPage())
             {
-                return SendFinalBatch();
+                return isAwaitingPage || SendFinalBatch();
             }
 
             MapSyncPacket packet = new(remainingBatches.Dequeue(), Position);
@@ -254,7 +288,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             // queue does not finalize the session while more pages remain.
             if (remainingBatches.Count == 0 && !TryFillNextPage())
             {
-                return SendFinalBatch();
+                return isAwaitingPage || SendFinalBatch();
             }
             return true;
         }
@@ -273,42 +307,35 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         /// </summary>
         private bool TryFillNextPage()
         {
-            if (pageFetcher == null || pagesExhausted)
-            {
-                return false;
-            }
-
-            while (remainingBatches.Count == 0)
+            while (pageFetcher != null && !pagesExhausted && !isAwaitingPage && remainingBatches.Count == 0)
             {
                 MapPiecePage page = pageFetcher(lastPagePosition, pageSize);
-                if (page.LastPosition == lastPagePosition && page.Pieces.Count == 0)
+                if (page == null)
                 {
-                    // Fetcher made no forward progress: stop instead of looping forever.
-                    pagesExhausted = true;
+                    isAwaitingPage = true;
                     break;
                 }
-
-                lastPagePosition = page.LastPosition;
-                if (!page.HasMore)
-                {
-                    pagesExhausted = true;
-                }
-
-                if (page.Pieces.Count > 0)
-                {
-                    foreach (var batch in MapBatcher.BuildBatches(page.Pieces, int.MaxValue, EffectiveTargetPacketBytes(), OnOversizedPiece))
-                    {
-                        remainingBatches.Enqueue(batch);
-                    }
-                }
-
-                if (!page.HasMore)
-                {
-                    break;
-                }
+                QueuePage(page);
             }
 
             return remainingBatches.Count > 0;
+        }
+
+        private void QueuePage(MapPiecePage page)
+        {
+            if (page.LastPosition == lastPagePosition && page.Pieces.Count == 0)
+            {
+                // Fetcher made no forward progress: stop instead of looping forever.
+                pagesExhausted = true;
+                return;
+            }
+
+            lastPagePosition = page.LastPosition;
+            pagesExhausted = !page.HasMore;
+            foreach (var batch in MapBatcher.BuildBatches(page.Pieces, int.MaxValue, EffectiveTargetPacketBytes(), OnOversizedPiece))
+            {
+                remainingBatches.Enqueue(batch);
+            }
         }
 
         /// <summary>
@@ -367,13 +394,19 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         public void Dispose()
         {
+            if (remainingBatches == null)
+            {
+                // Still being prepared: the final batch must carry the waypoint results.
+                endsWhenStarted = true;
+                return;
+            }
             // Always make sure the receiving side sees a final batch, so it can
             // finalize (finalize state, chat messages, per-player counters).
             if (!IsComplete)
             {
                 SendFinalBatch();
             }
-            remainingBatches?.Clear();
+            remainingBatches.Clear();
         }
 
         private void OnOversizedPiece(FastVec2i position, int bytes)

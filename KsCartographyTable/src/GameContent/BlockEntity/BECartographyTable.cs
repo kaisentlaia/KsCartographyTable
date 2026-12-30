@@ -94,9 +94,8 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             {
                 KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"OnWipeTableMap client");
                 CoreClientAPI.World.Player.TriggerFpAnimation(EnumHandInteract.BlockInteract);
+                MarkDirty();
             }
-
-            MarkDirty();
 
             return true;
         }

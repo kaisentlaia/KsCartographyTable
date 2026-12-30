@@ -105,6 +105,7 @@ public class TableMapStorageShould
     private void Upload(BlockEntityCartographyTable blockEntity, Dictionary<FastVec2i, MapPieceDB> pieces)
     {
         service.OnMapUploadRequest(new FakePlayer(Guid.NewGuid().ToString()), new MapSyncPacket(pieces, blockEntity.Pos, true, null, false));
+        serverApi.FinishMapWork(service);
     }
 
     /// <summary> How many pieces a player who has none of them gets from the table. </summary>
@@ -112,6 +113,7 @@ public class TableMapStorageShould
     {
         FakePlayer player = new(Guid.NewGuid().ToString());
         service.StartCartographyDownloadSession(CartographyAction.DownloadMap, serverApi.World, player, blockEntity.Block, blockEntity.Pos, blockEntity);
+        serverApi.FinishMapWork(service);
         int count = service.GetMapTransferSession(player, blockEntity.Pos).SentChunkCount;
         service.EndCartographyDownloadSession(player, blockEntity.Block, blockEntity);
         return count;
@@ -146,6 +148,7 @@ public class TableMapStorageShould
         Upload(table, MakePieces(10));
 
         service.ReleaseMapData(table);
+        serverApi.FinishMapWork(service);
         BlockEntityCartographyTable placedAgain = PlaceCopyOf(table, filledEast);
 
         Assert.That(CountDownloadablePieces(placedAgain), Is.EqualTo(10));
@@ -170,12 +173,14 @@ public class TableMapStorageShould
         Upload(table, MakePieces(10));
         BlockEntityCartographyTable neverUsedCopy = PlaceCopyOf(table, filledNorth);
         service.CleanupMapData(neverUsedCopy);
+        serverApi.FinishMapWork(service);
         Assert.That(CountDownloadablePieces(table), Is.EqualTo(10));
 
         BlockEntityCartographyTable usedCopy = PlaceCopyOf(table, filledNorth);
         Assert.That(CountDownloadablePieces(usedCopy), Is.EqualTo(10));
         service.WipeTableMap(usedCopy.Block, new FakePlayer("wiper"), usedCopy);
         service.CleanupMapData(usedCopy);
+        serverApi.FinishMapWork(service);
 
         Assert.That(CountDownloadablePieces(table), Is.EqualTo(10));
     }
@@ -187,6 +192,7 @@ public class TableMapStorageShould
         Assert.That(Directory.GetFiles(mapFolder, "*.db"), Has.Length.EqualTo(1));
 
         service.CleanupMapData(table);
+        serverApi.FinishMapWork(service);
 
         Assert.That(Directory.GetFiles(mapFolder), Is.Empty);
         Assert.That(table.Map.Empty, Is.True);
@@ -269,6 +275,7 @@ public class TableMapStorageShould
         Upload(otherTable, MakePieces(5, startX: 100));
 
         service.CleanupMapData(table);
+        serverApi.FinishMapWork(service);
 
         Assert.That(CountDownloadablePieces(otherTable), Is.EqualTo(5));
     }
@@ -280,6 +287,7 @@ public class TableMapStorageShould
         Upload(otherTable, MakePieces(5, startX: 100));
 
         service.WipeTableMap(table.Block, new FakePlayer("wiper"), table);
+        serverApi.FinishMapWork(service);
 
         Assert.That(CountDownloadablePieces(table), Is.Zero);
         Assert.That(CountDownloadablePieces(otherTable), Is.EqualTo(5));
@@ -294,6 +302,7 @@ public class TableMapStorageShould
 
         Assert.That(CountDownloadablePieces(table), Is.EqualTo(10));
         service.WipeTableMap(table.Block, new FakePlayer("wiper"), table);
+        serverApi.FinishMapWork(service);
 
         Assert.That(CountDownloadablePieces(otherTable), Is.EqualTo(10));
         using ServerMapDB oldMap = OpenOldMap(FilledNorthId);

@@ -1,5 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using Kaisentlaia.KsCartographyTableMod.API.Server;
 using System.IO;
 using NSubstitute;
 using Vintagestory.API.Common;
@@ -11,7 +15,9 @@ namespace KsCartographyTable.test.Unit;
 
 public class FakeCoreServerApi : ICoreServerAPI
 {
-    public IServerEventAPI Event => Substitute.For<IServerEventAPI>();
+    public IServerEventAPI Event { get; } = Substitute.For<IServerEventAPI>();
+
+    private readonly ConcurrentQueue<Action> mainThreadTasks = new();
 
     public IWorldManagerAPI WorldManager => Substitute.For<IWorldManagerAPI>();
 
@@ -23,7 +29,7 @@ public class FakeCoreServerApi : ICoreServerAPI
 
     public IPlayerDataManager PlayerData => Substitute.For<IPlayerDataManager>();
 
-    public IServerNetworkAPI Network => Substitute.For<IServerNetworkAPI>();
+    public IServerNetworkAPI Network { get; } = Substitute.For<IServerNetworkAPI>();
     private readonly IServerWorldAccessor world;
 
     public IServerWorldAccessor World { get { return world; } }
@@ -62,6 +68,29 @@ public class FakeCoreServerApi : ICoreServerAPI
             blockAccessor = Substitute.For<IBlockAccessor>();
         }
         world = new FakeServerWorldAccessor(savegameIdentifier, blockAccessor);
+        Event.When(e => e.EnqueueMainThreadTask(Arg.Any<Action>(), Arg.Any<string>()))
+            .Do(call => mainThreadTasks.Enqueue(call.Arg<Action>()));
+    }
+
+    /// <summary> Runs what was queued for the main thread, as the game does every tick. </summary>
+    public void RunMainThreadTasks()
+    {
+        while (mainThreadTasks.TryDequeue(out Action task))
+        {
+            task();
+        }
+    }
+
+    /// <summary> Lets the service finish the map work it does in the background. </summary>
+    public void FinishMapWork(ServerCartographyService service)
+    {
+        Stopwatch timer = Stopwatch.StartNew();
+        while (service.HasPendingMapWork)
+        {
+            Assert.That(timer.Elapsed.TotalSeconds, Is.LessThan(30), "the background work did not finish");
+            RunMainThreadTasks();
+            Thread.Sleep(1);
+        }
     }
 
     public void BroadcastMessageToAllGroups(string message, EnumChatType chatType, string data = null)

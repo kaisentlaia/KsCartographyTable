@@ -41,6 +41,18 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			Synced = Added > 0 || Edited > 0 || Deleted > 0;
         }
     }
+
+    /// <summary>
+    /// Copy of what the worker needs to know about a player's waypoints, taken on the main
+    /// thread. Of the player, the worker may only read the uid.
+    /// </summary>
+    internal sealed record WaypointSnapshot(IPlayer Player, DateTime LastSync, List<Waypoint> Waypoints, List<string> DeletedWaypointIds);
+
+    /// <summary>
+    /// What a download changes on the player's map, to be applied on the main thread.
+    /// </summary>
+    internal sealed record WaypointChanges(List<Waypoint> Added, List<CartographyWaypoint> Updated, List<CartographyWaypoint> Deleted);
+
 	public class ServerWaypointManager
 	{
 		public ICoreServerAPI CoreServerAPI;
@@ -265,205 +277,240 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
         }
 
-        internal WaypointSyncResult UpdateTableWaypoints(IServerPlayer fromPlayer, BlockPos blockPos, ServerMapDB mapDB)
+        /// <summary> Main thread only. </summary>
+        internal WaypointSnapshot TakeSnapshot(IPlayer player, BlockEntityCartographyTable blockEntity)
         {
-            BlockEntityCartographyTable blockEntity = (BlockEntityCartographyTable)CoreServerAPI.World.BlockAccessor.GetBlockEntity(blockPos);
-            if (blockEntity != null)
+            if (player is IServerPlayer serverPlayer && EnsureWaypointGuids(serverPlayer))
             {
-                if (EnsureWaypointGuids(fromPlayer))
-                {
-                    ResendWaypointsToPlayer(fromPlayer);
-                }
-                DateTime playerLastDownload = blockEntity.Map.GetPlayerLastSync(fromPlayer);
-                List<CartographyWaypoint> playerSharedDbWaypoints = mapDB.GetPlayerSharedWaypoints(fromPlayer);
-                List<Waypoint> playerCurrentWaypoints = GetPlayerWaypoints(fromPlayer);
-
-                List<CartographyWaypoint> newWaypoints = [.. playerCurrentWaypoints.Where(w => playerSharedDbWaypoints.Find(sw => sw.Guid == w.Guid) == null).Select(waypoint => new CartographyWaypoint(waypoint))];
-
-                List<CartographyWaypoint> waypointsToCreate = [];
-                List<CartographyWaypoint> existingWaypointsToTrack = [];
-                List<CartographyWaypoint> waypointsToUpdate = [.. playerSharedDbWaypoints
-                    .Select(sharedWaypoint =>
-                    {
-                        var currentWaypoint = playerCurrentWaypoints.Find(current =>
-                            current.Guid == sharedWaypoint.Guid &&
-                            (current.Color != sharedWaypoint.Color ||
-                            current.Title != sharedWaypoint.Title ||
-                            current.Icon != sharedWaypoint.Icon ||
-                            current.Pinned != sharedWaypoint.Pinned));
-
-                        if (currentWaypoint != null)
-                        {
-                            sharedWaypoint.Color = currentWaypoint.Color;
-                            sharedWaypoint.Title = currentWaypoint.Title;
-                            sharedWaypoint.Icon = currentWaypoint.Icon;
-                            sharedWaypoint.Pinned = currentWaypoint.Pinned;
-
-                            return sharedWaypoint;
-                        }
-
-                        return null;
-                    })
-                    .Where(w => w != null)];
-                newWaypoints.ForEach(waypoint =>
-                {
-                    CartographyWaypoint matching = mapDB.GetMatchingWaypoint(waypoint);
-                    if (matching != null)
-                    {
-					    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Found a matching waypoint in db, creating with parentGuid: {matching.Guid} {matching.Title} {matching.Icon} {matching.Position}");
-                        waypoint.ParentGuid = matching.Guid;
-                        waypoint.LastUpdated = matching.LastUpdated;
-                        existingWaypointsToTrack.Add(waypoint);
-                    } 
-                    else
-                    {
-					    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"No matching waypoint in db, creating with parent null: {waypoint.Guid} {waypoint.Title} {waypoint.Icon} {waypoint.Position}");
-                        waypointsToCreate.Add(waypoint);
-                    }
-                });
-                int createdCount = mapDB.CreateWaypoints(waypointsToCreate);
-                mapDB.CreateWaypoints(existingWaypointsToTrack);
-
-                List<CartographyWaypoint> rejectedWaypoints = [.. waypointsToUpdate.Where(w => w.LastUpdated > playerLastDownload)];
-
-                rejectedWaypoints.ForEach(rejectedWaypoint =>
-                {
-                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Rejected waypoint: {rejectedWaypoint.Guid} {rejectedWaypoint.Title} {rejectedWaypoint.Icon} {rejectedWaypoint.Position} last updated {rejectedWaypoint.LastUpdated} vs player's last download {playerLastDownload}");
-                });
-
-                List<CartographyWaypoint> updatedWaypoints = [.. waypointsToUpdate.Where(w => w.LastUpdated <= playerLastDownload)];
-
-                updatedWaypoints.ForEach(updatedWaypoint =>
-                {
-                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Updated waypoint: {updatedWaypoint.Guid} {updatedWaypoint.Title} {updatedWaypoint.Icon} {updatedWaypoint.Position} last updated {updatedWaypoint.LastUpdated} vs player's last download {playerLastDownload}");
-                });
-
-                mapDB.UpdateWaypoints(updatedWaypoints);
-
-                List<CartographyWaypoint> deletedWaypoints = mapDB.GetWaypointsToDelete(GetDeletedWaypointsIds(fromPlayer));                
-                mapDB.DeleteWaypoints(deletedWaypoints);
-
-                return new WaypointSyncResult(createdCount, updatedWaypoints.Count, rejectedWaypoints.Count, deletedWaypoints.Count);
+                ResendWaypointsToPlayer(serverPlayer);
             }
-            return new WaypointSyncResult(0, 0, 0, 0);
+            List<Waypoint> waypoints = [.. GetPlayerWaypoints(player).Select(waypoint => new Waypoint
+            {
+                Color = waypoint.Color,
+                Position = waypoint.Position.Clone(),
+                Guid = waypoint.Guid,
+                Icon = waypoint.Icon,
+                OwningPlayerUid = waypoint.OwningPlayerUid,
+                Title = waypoint.Title,
+                Pinned = waypoint.Pinned
+            })];
+            return new(player, blockEntity.GetPlayerLastDownload(player), waypoints, GetDeletedWaypointsIds(player));
         }
 
-        internal WaypointSyncResult UpdatePlayerWaypoints(IPlayer forPlayer, BlockEntityCartographyTable blockEntity, ServerMapDB mapDB)
+        /// <summary> Runs on the worker: must not use the game's waypoints. </summary>
+        internal WaypointSyncResult UpdateTableWaypoints(WaypointSnapshot snapshot, ServerMapDB mapDB)
         {
-            if (blockEntity != null)
+            DateTime playerLastDownload = snapshot.LastSync;
+            List<CartographyWaypoint> playerSharedDbWaypoints = mapDB.GetPlayerSharedWaypoints(snapshot.Player);
+            List<Waypoint> playerCurrentWaypoints = snapshot.Waypoints;
+
+            List<CartographyWaypoint> newWaypoints = [.. playerCurrentWaypoints.Where(w => playerSharedDbWaypoints.Find(sw => sw.Guid == w.Guid) == null).Select(waypoint => new CartographyWaypoint(waypoint))];
+
+            List<CartographyWaypoint> waypointsToCreate = [];
+            List<CartographyWaypoint> existingWaypointsToTrack = [];
+            List<CartographyWaypoint> waypointsToUpdate = [.. playerSharedDbWaypoints
+                .Select(sharedWaypoint =>
+                {
+                    var currentWaypoint = playerCurrentWaypoints.Find(current =>
+                        current.Guid == sharedWaypoint.Guid &&
+                        (current.Color != sharedWaypoint.Color ||
+                        current.Title != sharedWaypoint.Title ||
+                        current.Icon != sharedWaypoint.Icon ||
+                        current.Pinned != sharedWaypoint.Pinned));
+
+                    if (currentWaypoint != null)
+                    {
+                        sharedWaypoint.Color = currentWaypoint.Color;
+                        sharedWaypoint.Title = currentWaypoint.Title;
+                        sharedWaypoint.Icon = currentWaypoint.Icon;
+                        sharedWaypoint.Pinned = currentWaypoint.Pinned;
+
+                        return sharedWaypoint;
+                    }
+
+                    return null;
+                })
+                .Where(w => w != null)];
+            newWaypoints.ForEach(waypoint =>
             {
-                List<CartographyWaypoint> playerSharedWaypoints = mapDB.GetPlayerSharedWaypoints(forPlayer);
-                List<CartographyWaypoint> newWaypointsForPlayer = mapDB.GetNewWaypointsForPlayer(forPlayer);
-                List<CartographyWaypoint> updatedWaypointsForPlayer = mapDB.GetUpdatedWaypointsForPlayer(forPlayer, blockEntity.GetPlayerLastDownload(forPlayer));
-                List<CartographyWaypoint> deletedWaypointsForPlayer = mapDB.GetDeletedWaypointsForPlayer(forPlayer, blockEntity.GetPlayerLastDownload(forPlayer));
-
-                List<CartographyWaypoint> matchingPlayerWaypoints = [];
-                List<CartographyWaypoint> newSharedWaypoints = [];
-                List<Waypoint> currentPlayerWaypoints = GetPlayerWaypoints(forPlayer);
-                newWaypointsForPlayer.ForEach(parentWaypoint =>
+                CartographyWaypoint matching = mapDB.GetMatchingWaypoint(waypoint);
+                if (matching != null)
                 {
-                    Waypoint playerIdenticalWaypoint = currentPlayerWaypoints.Find(playerWaypoint => playerWaypoint.Position == parentWaypoint.Position && playerWaypoint.Icon == parentWaypoint.Icon && playerWaypoint.Title == parentWaypoint.Title);
-                    bool playerHasIdenticalWaypoint = playerIdenticalWaypoint != null;
-                    bool waypointTrackedInDb = playerIdenticalWaypoint != null && playerSharedWaypoints.Find(sharedWaypoint => sharedWaypoint.Guid == playerIdenticalWaypoint.Guid) != null;
-                    if (waypointTrackedInDb)
-                    {
-					    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"New waypoint already exists in db: {parentWaypoint.Guid} {parentWaypoint.Title} {parentWaypoint.Icon}");
-                    }
-                    else if (playerHasIdenticalWaypoint)
-                    {
-					    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Tracking existing waypoint: {playerIdenticalWaypoint.Guid} {playerIdenticalWaypoint.Title} {playerIdenticalWaypoint.Icon}");
-                        // the waypoint is present in the player's waypoint but doesn't exist on the db yet
-                        CartographyWaypoint sharedWaypoint = new(playerIdenticalWaypoint)
-                        {
-                            LastUpdated = parentWaypoint.LastUpdated,
-                            ParentGuid = parentWaypoint.Guid
-                        };
-                        matchingPlayerWaypoints.Add(sharedWaypoint);
-                    }
-                    else
-                    {
-                        Waypoint newWaypoint = new()
-                        {
-                            Color = parentWaypoint.Color,
-                            Position = parentWaypoint.Position,
-                            Guid = Guid.NewGuid().ToString(),
-                            Icon = parentWaypoint.Icon,
-                            OwningPlayerUid = forPlayer.PlayerUID,
-                            Title = parentWaypoint.Title
-                        };
-					    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Creating new player waypoint: {newWaypoint.Guid} {newWaypoint.Title} {newWaypoint.Icon}");
-                        WaypointMapLayer.Waypoints.Add(newWaypoint);
-
-                        CartographyWaypoint sharedWaypoint = new(newWaypoint)
-                        {
-                            LastUpdated = parentWaypoint.LastUpdated,
-                            ParentGuid = parentWaypoint.Guid
-                        };
-                        newSharedWaypoints.Add(sharedWaypoint);
-                    }
-                });
-
-                int createdCount = newSharedWaypoints.Count;
-
-                playerSharedWaypoints.ForEach(sharedWaypoint =>
+                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Found a matching waypoint in db, creating with parentGuid: {matching.Guid} {matching.Title} {matching.Icon} {matching.Position}");
+                    waypoint.ParentGuid = matching.Guid;
+                    waypoint.LastUpdated = matching.LastUpdated;
+                    existingWaypointsToTrack.Add(waypoint);
+                }
+                else
                 {
-                    Waypoint existing = currentPlayerWaypoints.Find(playerWaypoint => playerWaypoint.Guid == sharedWaypoint.Guid);
-                    if (existing == null)
-                    {
-					    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Restoring player waypoint: {sharedWaypoint.Guid} {sharedWaypoint.Title} {sharedWaypoint.Icon}");
-                        Waypoint newWaypoint = new()
-                        {
-                            Color = sharedWaypoint.Color,
-                            Position = sharedWaypoint.Position,
-                            Guid = sharedWaypoint.Guid,
-                            Icon = sharedWaypoint.Icon,
-                            OwningPlayerUid = sharedWaypoint.OwningPlayerUid,
-                            Title = sharedWaypoint.Title,
-                            Pinned = sharedWaypoint.Pinned
-                        };
-                        WaypointMapLayer.Waypoints.Add(newWaypoint);
-                        createdCount++;
-                    }
-                });
+                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"No matching waypoint in db, creating with parent null: {waypoint.Guid} {waypoint.Title} {waypoint.Icon} {waypoint.Position}");
+                    waypointsToCreate.Add(waypoint);
+                }
+            });
+            int createdCount = mapDB.CreateWaypoints(waypointsToCreate);
+            mapDB.CreateWaypoints(existingWaypointsToTrack);
 
-                mapDB.CreateWaypoints(matchingPlayerWaypoints);
-                mapDB.CreateWaypoints(newSharedWaypoints);
+            List<CartographyWaypoint> rejectedWaypoints = [.. waypointsToUpdate.Where(w => w.LastUpdated > playerLastDownload)];
 
-                int updatedCount = 0;
-                updatedWaypointsForPlayer.ForEach(waypoint =>
+            rejectedWaypoints.ForEach(rejectedWaypoint =>
+            {
+                KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Rejected waypoint: {rejectedWaypoint.Guid} {rejectedWaypoint.Title} {rejectedWaypoint.Icon} {rejectedWaypoint.Position} last updated {rejectedWaypoint.LastUpdated} vs player's last download {playerLastDownload}");
+            });
+
+            List<CartographyWaypoint> updatedWaypoints = [.. waypointsToUpdate.Where(w => w.LastUpdated <= playerLastDownload)];
+
+            updatedWaypoints.ForEach(updatedWaypoint =>
+            {
+                KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Updated waypoint: {updatedWaypoint.Guid} {updatedWaypoint.Title} {updatedWaypoint.Icon} {updatedWaypoint.Position} last updated {updatedWaypoint.LastUpdated} vs player's last download {playerLastDownload}");
+            });
+
+            mapDB.UpdateWaypoints(updatedWaypoints);
+
+            List<CartographyWaypoint> deletedWaypoints = mapDB.GetWaypointsToDelete(snapshot.DeletedWaypointIds);
+            mapDB.DeleteWaypoints(deletedWaypoints);
+
+            return new WaypointSyncResult(createdCount, updatedWaypoints.Count, rejectedWaypoints.Count, deletedWaypoints.Count);
+        }
+
+        /// <summary> Runs on the worker: must not use the game's waypoints. </summary>
+        internal WaypointChanges GetPlayerChanges(WaypointSnapshot snapshot, ServerMapDB mapDB)
+        {
+            IPlayer forPlayer = snapshot.Player;
+            List<Waypoint> addedWaypoints = [];
+            List<CartographyWaypoint> playerSharedWaypoints = mapDB.GetPlayerSharedWaypoints(forPlayer);
+            List<CartographyWaypoint> newWaypointsForPlayer = mapDB.GetNewWaypointsForPlayer(forPlayer);
+            List<CartographyWaypoint> updatedWaypointsForPlayer = mapDB.GetUpdatedWaypointsForPlayer(forPlayer, snapshot.LastSync);
+            List<CartographyWaypoint> deletedWaypointsForPlayer = mapDB.GetDeletedWaypointsForPlayer(forPlayer, snapshot.LastSync);
+
+            List<CartographyWaypoint> matchingPlayerWaypoints = [];
+            List<CartographyWaypoint> newSharedWaypoints = [];
+            List<Waypoint> currentPlayerWaypoints = snapshot.Waypoints;
+            newWaypointsForPlayer.ForEach(parentWaypoint =>
+            {
+                Waypoint playerIdenticalWaypoint = currentPlayerWaypoints.Find(playerWaypoint => playerWaypoint.Position == parentWaypoint.Position && playerWaypoint.Icon == parentWaypoint.Icon && playerWaypoint.Title == parentWaypoint.Title);
+                bool playerHasIdenticalWaypoint = playerIdenticalWaypoint != null;
+                bool waypointTrackedInDb = playerIdenticalWaypoint != null && playerSharedWaypoints.Find(sharedWaypoint => sharedWaypoint.Guid == playerIdenticalWaypoint.Guid) != null;
+                if (waypointTrackedInDb)
                 {
-                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Updated waypoint to use: {waypoint.Guid} {waypoint.Title} {waypoint.Icon} {waypoint.Color} pinned {waypoint.Pinned}");
-                    Waypoint playerWaypointToUpdate = WaypointMapLayer.Waypoints.Find(playerWaypoint => playerWaypoint.Guid == waypoint.Guid);
-                    if (playerWaypointToUpdate.Color != waypoint.Color || playerWaypointToUpdate.Title != waypoint.Title || playerWaypointToUpdate.Icon != waypoint.Icon || playerWaypointToUpdate.Pinned != waypoint.Pinned)
-                    {
-                        KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Player waypoint to update: {playerWaypointToUpdate.Guid} {playerWaypointToUpdate.Title} {playerWaypointToUpdate.Icon} {playerWaypointToUpdate.Color} pinned {playerWaypointToUpdate.Pinned}");
-                        playerWaypointToUpdate.Color = waypoint.Color;
-                        playerWaypointToUpdate.Title = waypoint.Title;
-                        playerWaypointToUpdate.Icon = waypoint.Icon;
-                        playerWaypointToUpdate.Pinned = waypoint.Pinned;
-                        updatedCount += 1;
-                        
-                        KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Player waypoint updated to: {playerWaypointToUpdate.Guid} {playerWaypointToUpdate.Title} {playerWaypointToUpdate.Icon} {playerWaypointToUpdate.Color} pinned {playerWaypointToUpdate.Pinned}");
-                    }
-                });
-
-                int deletedCount = 0;
-                deletedWaypointsForPlayer.ForEach(waypoint =>
+                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"New waypoint already exists in db: {parentWaypoint.Guid} {parentWaypoint.Title} {parentWaypoint.Icon}");
+                }
+                else if (playerHasIdenticalWaypoint)
                 {
-                    if (WaypointMapLayer.Waypoints.Find(playerWaypoint => playerWaypoint.Guid == waypoint.Guid) != null)
+                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Tracking existing waypoint: {playerIdenticalWaypoint.Guid} {playerIdenticalWaypoint.Title} {playerIdenticalWaypoint.Icon}");
+                    // the waypoint is present in the player's waypoint but doesn't exist on the db yet
+                    CartographyWaypoint sharedWaypoint = new(playerIdenticalWaypoint)
                     {
-                        deletedCount += 1;
-                        WaypointMapLayer.Waypoints.RemoveAll(playerWaypoint => playerWaypoint.Guid == waypoint.Guid);
-                        AddDeletedWaypointId(waypoint, forPlayer);
-                    }
-                });
+                        LastUpdated = parentWaypoint.LastUpdated,
+                        ParentGuid = parentWaypoint.Guid
+                    };
+                    matchingPlayerWaypoints.Add(sharedWaypoint);
+                }
+                else
+                {
+                    Waypoint newWaypoint = new()
+                    {
+                        Color = parentWaypoint.Color,
+                        Position = parentWaypoint.Position,
+                        Guid = Guid.NewGuid().ToString(),
+                        Icon = parentWaypoint.Icon,
+                        OwningPlayerUid = forPlayer.PlayerUID,
+                        Title = parentWaypoint.Title
+                    };
+                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Creating new player waypoint: {newWaypoint.Guid} {newWaypoint.Title} {newWaypoint.Icon}");
+                    addedWaypoints.Add(newWaypoint);
 
-                ResendWaypointsToPlayer(forPlayer as IServerPlayer);
-                
-                return new WaypointSyncResult(createdCount, updatedCount, 0, deletedCount);
-                
-            }
-            return new WaypointSyncResult(0, 0, 0, 0);
+                    CartographyWaypoint sharedWaypoint = new(newWaypoint)
+                    {
+                        LastUpdated = parentWaypoint.LastUpdated,
+                        ParentGuid = parentWaypoint.Guid
+                    };
+                    newSharedWaypoints.Add(sharedWaypoint);
+                }
+            });
+
+            playerSharedWaypoints.ForEach(sharedWaypoint =>
+            {
+                Waypoint existing = currentPlayerWaypoints.Find(playerWaypoint => playerWaypoint.Guid == sharedWaypoint.Guid);
+                if (existing == null)
+                {
+                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Restoring player waypoint: {sharedWaypoint.Guid} {sharedWaypoint.Title} {sharedWaypoint.Icon}");
+                    Waypoint newWaypoint = new()
+                    {
+                        Color = sharedWaypoint.Color,
+                        Position = sharedWaypoint.Position,
+                        Guid = sharedWaypoint.Guid,
+                        Icon = sharedWaypoint.Icon,
+                        OwningPlayerUid = sharedWaypoint.OwningPlayerUid,
+                        Title = sharedWaypoint.Title,
+                        Pinned = sharedWaypoint.Pinned
+                    };
+                    addedWaypoints.Add(newWaypoint);
+                }
+            });
+
+            mapDB.CreateWaypoints(matchingPlayerWaypoints);
+            mapDB.CreateWaypoints(newSharedWaypoints);
+
+            return new WaypointChanges(addedWaypoints, updatedWaypointsForPlayer, deletedWaypointsForPlayer);
+        }
+
+        /// <summary> Main thread only. </summary>
+        internal WaypointSyncResult UpdatePlayerWaypoints(IPlayer forPlayer, WaypointChanges changes)
+        {
+            WaypointSyncResult result = ApplyChanges(WaypointMapLayer.Waypoints, forPlayer, changes);
+            ResendWaypointsToPlayer(forPlayer as IServerPlayer);
+            return result;
+        }
+
+        /// <summary>
+        /// The player may have changed their waypoints since the snapshot was taken.
+        /// </summary>
+        internal WaypointSyncResult ApplyChanges(List<Waypoint> waypoints, IPlayer forPlayer, WaypointChanges changes)
+        {
+            int createdCount = 0;
+            changes.Added.ForEach(waypoint =>
+            {
+                if (!waypoints.Exists(existing => existing.Guid == waypoint.Guid))
+                {
+                    waypoints.Add(waypoint);
+                    createdCount++;
+                }
+            });
+
+            int updatedCount = 0;
+            changes.Updated.ForEach(waypoint =>
+            {
+                KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Updated waypoint to use: {waypoint.Guid} {waypoint.Title} {waypoint.Icon} {waypoint.Color} pinned {waypoint.Pinned}");
+                Waypoint playerWaypointToUpdate = waypoints.Find(playerWaypoint => playerWaypoint.Guid == waypoint.Guid);
+                if (playerWaypointToUpdate == null)
+                {
+                    return;
+                }
+                if (playerWaypointToUpdate.Color != waypoint.Color || playerWaypointToUpdate.Title != waypoint.Title || playerWaypointToUpdate.Icon != waypoint.Icon || playerWaypointToUpdate.Pinned != waypoint.Pinned)
+                {
+                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Player waypoint to update: {playerWaypointToUpdate.Guid} {playerWaypointToUpdate.Title} {playerWaypointToUpdate.Icon} {playerWaypointToUpdate.Color} pinned {playerWaypointToUpdate.Pinned}");
+                    playerWaypointToUpdate.Color = waypoint.Color;
+                    playerWaypointToUpdate.Title = waypoint.Title;
+                    playerWaypointToUpdate.Icon = waypoint.Icon;
+                    playerWaypointToUpdate.Pinned = waypoint.Pinned;
+                    updatedCount += 1;
+
+                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Player waypoint updated to: {playerWaypointToUpdate.Guid} {playerWaypointToUpdate.Title} {playerWaypointToUpdate.Icon} {playerWaypointToUpdate.Color} pinned {playerWaypointToUpdate.Pinned}");
+                }
+            });
+
+            int deletedCount = 0;
+            changes.Deleted.ForEach(waypoint =>
+            {
+                if (waypoints.Exists(playerWaypoint => playerWaypoint.Guid == waypoint.Guid))
+                {
+                    deletedCount += 1;
+                    waypoints.RemoveAll(playerWaypoint => playerWaypoint.Guid == waypoint.Guid);
+                    AddDeletedWaypointId(waypoint, forPlayer);
+                }
+            });
+
+            return new WaypointSyncResult(createdCount, updatedCount, 0, deletedCount);
         }
     }
 }

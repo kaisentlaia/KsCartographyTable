@@ -95,6 +95,7 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         {
             serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
         });
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
 
         Assert.That(fakeBlockEntity.Map?.ExploredAreasIds, Is.Not.Null);
         Assert.That(fakeBlockEntity.Map?.ExploredAreasIds, Is.EqualTo(chunkIds));
@@ -107,11 +108,13 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         {
             serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
         });
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         
         serverCartographyService.StartCartographyDownloadSession(CartographyAction.DownloadMap, fakeCoreServerApi.World, fakePlayer2, fakeTable, fakeBlockEntity.Pos, fakeBlockEntity);
         float seconds = 0.0f;
         while (seconds < 1.5)
         {
+            fakeCoreServerApi.FinishMapWork(serverCartographyService);
             seconds += 0.1f;
             serverCartographyService.ContinueCartographyDownloadSession(fakePlayer2, seconds, fakeTable, fakeBlockEntity);
         }
@@ -131,7 +134,9 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         {
             serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
         });
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         serverCartographyService.CleanupPlayerSessions(fakePlayer1);
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
 
         Assert.That(uploadedIds, Is.Not.Empty);
         Assert.That(fakeBlockEntity.Map.ExploredAreasIds, Is.EquivalentTo(uploadedIds));
@@ -144,9 +149,11 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         {
             serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
         });
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         Assert.That(fakeBlockEntity.Map.IsWriting, Is.True);
 
         serverCartographyService.CleanupPlayerSessions(fakePlayer1);
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
 
         Assert.That(fakeBlockEntity.Map.IsWriting, Is.False);
     }
@@ -175,7 +182,9 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         {
             serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
         });
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         serverCartographyService.StartCartographyDownloadSession(CartographyAction.DownloadMap, fakeCoreServerApi.World, fakePlayer2, fakeTable, fakeBlockEntity.Pos, fakeBlockEntity);
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         Assert.That(serverCartographyService.GetMapTransferSession(fakePlayer2, fakeBlockEntity.Pos).IsComplete, Is.True);
         HoldAfterDownload(fakePlayer2, 1);
         Assert.That(fakeBlockEntity.Map.HasWrittenData, Is.True);
@@ -195,7 +204,9 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         {
             serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
         });
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         serverCartographyService.StartCartographyDownloadSession(CartographyAction.DownloadMap, fakeCoreServerApi.World, fakePlayer1, fakeTable, fakeBlockEntity.Pos, fakeBlockEntity);
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         Assert.That(fakeBlockEntity.Map.HasWrittenData, Is.True, "still set by the upload");
 
         fakeBlockEntity.ClearReceivedCalls();
@@ -216,8 +227,10 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         {
             serverCartographyService.OnMapUploadRequest(fakePlayer1, new MapSyncPacket(packet.Pieces, table.Pos, packet.IsFinalBatch, null, false));
         });
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         Settings.TargetPacketBytes = 1;
         serverCartographyService.StartCartographyDownloadSession(CartographyAction.DownloadMap, fakeCoreServerApi.World, fakePlayer2, table.Block, table.Pos, table);
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         MapTransferSession session = serverCartographyService.GetMapTransferSession(fakePlayer2, table.Pos);
         Assert.That(session.IsComplete, Is.False);
         return session;
@@ -229,6 +242,7 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         MapTransferSession session = StartUnfinishedDownload(fakeBlockEntity);
 
         serverCartographyService.CleanupMapData(fakeBlockEntity);
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
 
         // An exception here makes a dedicated server disconnect the downloading player.
         Assert.That(() => serverCartographyService.OnDownloadAckFromClient(fakePlayer2, new MapTransferAckPacket(fakeBlockEntity.Pos, 1)), Throws.Nothing);
@@ -241,6 +255,7 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         StartUnfinishedDownload(fakeBlockEntity);
 
         serverCartographyService.CleanupMapData(fakeBlockEntity);
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
 
         Assert.That(() => serverCartographyService.EndCartographyDownloadSession(fakePlayer2, fakeTable, fakeBlockEntity), Throws.Nothing);
         Assert.That(serverCartographyService.HasCartographyDownloadSession(fakePlayer2, fakeBlockEntity.Pos), Is.False);
@@ -259,6 +274,7 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         int sentBeforeAck = session.SentChunkCount;
 
         serverCartographyService.CleanupMapData(fakeBlockEntity);
+        fakeCoreServerApi.FinishMapWork(serverCartographyService);
         serverCartographyService.OnDownloadAckFromClient(fakePlayer2, new MapTransferAckPacket(otherTable.Pos, 1));
 
         Assert.That(session.IsComplete, Is.False);

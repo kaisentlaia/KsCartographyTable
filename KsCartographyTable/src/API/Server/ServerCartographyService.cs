@@ -1,8 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Threading;
+using System.Runtime.CompilerServices;
 using Kaisentlaia.KsCartographyTableMod.API.Common;
 using Kaisentlaia.KsCartographyTableMod.GameContent;
 using ProtoBuf;
@@ -59,147 +60,159 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         // The last table each player started using, by player uid.
         private readonly Dictionary<string, BlockPos> lastUsedTables = [];
 
-		readonly Dictionary<string, ServerMapDB> tableDBConnections = new Dictionary<string, ServerMapDB>();
-        
+        // Tables whose map is being wiped.
+        private readonly HashSet<BlockEntityCartographyTable> tablesBeingWiped = [];
+
+        private readonly ConditionalWeakTable<BlockEntityCartographyTable, TableMapKey> tableMapKeys = [];
+
+        // How long a stopping server waits for the maps to be saved.
+        private const int STOP_TIMEOUT_MS = 60000;
+
+        // Does all the work on the map databases, one job at a time and in order, so that
+        // the main thread never waits for them.
+        private readonly SerialDatabaseWorker<TableMapStorage> mapWorker;
+        private volatile bool isStopping;
+
+        /// <summary> True until the results of all the queued work were handled. </summary>
+        internal bool HasPendingMapWork => mapWorker.OutstandingJobs > 0;
+
+        private SerialDatabaseWorker<TableMapStorage> StartMapWorker()
+        {
+            string folder = Path.Combine(GamePaths.DataPath, "ModData", CoreServerAPI.World.SavegameIdentifier, CartographyTableConstants.MOD_ID);
+            // The waypoint positions are saved as text, so both threads must format numbers
+            // in the same way.
+            CultureInfo culture = CultureInfo.CurrentCulture;
+            return new SerialDatabaseWorker<TableMapStorage>(
+                () =>
+                {
+                    CultureInfo.CurrentCulture = culture;
+                    return new TableMapStorage(CoreServerAPI, folder);
+                },
+                callback =>
+                {
+                    if (!isStopping)
+                    {
+                        CoreServerAPI.Event.EnqueueMainThreadTask(callback, CartographyTableConstants.MOD_ID);
+                    }
+                },
+                // Acks already limit how much the players can queue, and work that keeps
+                // the maps consistent must never be refused.
+                maximumJobs: int.MaxValue,
+                maximumBytes: long.MaxValue);
+        }
+
         /// <summary>
-        /// Opens the map of a table. Every table has its own database, named after an id
-        /// saved with the table, so it follows the table when it is moved, turned or its
-        /// quill is taken. Tables without an id yet get one here. Returns null if the
-        /// database can't be opened.
+        /// Queues work on the map databases. onDone and onError run on the main thread.
         /// </summary>
-        private ServerMapDB GetTableMapDB(BlockEntityCartographyTable blockEntity)
+        private void RunInBackground<TResult>(BlockPos position, System.Func<TableMapStorage, TResult> work, Action<TResult> onDone, Action onError = null)
+        {
+            void Handle(Action handler)
+            {
+                try
+                {
+                    handler?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Failed to handle the result of map work for the table at {position}: {ex}");
+                }
+            }
+
+            mapWorker.TryEnqueue(
+                work,
+                result => Handle(() => onDone?.Invoke(result)),
+                error =>
+                {
+                    CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Map work failed for the table at {position}: {error}");
+                    Handle(onError);
+                });
+        }
+
+        /// <summary>
+        /// Queues work on the map of a table. work runs on the worker, and must not touch the
+        /// block entity. onDone and onFailed run on the main thread; if the table was
+        /// removed in the meantime only onFailed does.
+        /// </summary>
+        private void RunOnTableMap<TResult>(BlockEntityCartographyTable blockEntity, System.Func<ServerMapDB, TResult> work, Action<TResult> onDone = null, Action onFailed = null)
+        {
+            TableMapRequest request = MakeMapRequest(blockEntity);
+            RunInBackground(
+                blockEntity.Pos,
+                maps =>
+                {
+                    ServerMapDB mapDB = maps.Open(request, out TableMapUpdate update);
+                    try
+                    {
+                        return (update, result: work(mapDB), error: (Exception)null);
+                    }
+                    catch (Exception ex)
+                    {
+                        // The table must learn about its new map even if the work failed.
+                        return (update, result: default(TResult), error: ex);
+                    }
+                },
+                outcome =>
+                {
+                    if (!tableMapKeys.TryGetValue(blockEntity, out TableMapKey currentKey) || currentKey != request.Key)
+                    {
+                        onFailed?.Invoke();
+                        return;
+                    }
+                    if (outcome.update != null)
+                    {
+                        blockEntity.Map.MapId = outcome.update.MapId;
+                        if (outcome.update.Contents != null)
+                        {
+                            ListMapContents(blockEntity, outcome.update.Contents);
+                        }
+                        blockEntity.MarkDirty();
+                    }
+                    if (outcome.error != null)
+                    {
+                        CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Map work failed for the table at {blockEntity.Pos}: {outcome.error}");
+                        onFailed?.Invoke();
+                        return;
+                    }
+                    onDone?.Invoke(outcome.result);
+                },
+                onFailed);
+        }
+
+        private TableMapRequest MakeMapRequest(BlockEntityCartographyTable blockEntity)
         {
             blockEntity.EnsureMap();
-            string mapId = blockEntity.Map.MapId;
-            string position = blockEntity.Pos.ToString();
-            try
-            {
-                if (mapId == null)
-                {
-                    // Up to version 2.0.8 the databases were named after the block id, so
-                    // equal tables shared one. Tables with saved data start with a copy.
-                    List<string> oldMapPaths = blockEntity.Map.Empty ? [] : GetOldMapPaths(blockEntity.Block);
-                    return CreateTableMapDB(blockEntity, position, oldMapPaths);
-                }
-
-                bool isMissing = !tableDBConnections.ContainsKey(mapId) && !File.Exists(GetMapPath(mapId));
-                ServerMapDB mapDB = OpenMapDB(mapId);
-                if (mapDB.TablePosition == null)
-                {
-                    mapDB.SetTablePosition(position);
-                }
-                if (mapDB.TablePosition != position)
-                {
-                    // The map belongs to another table: this one was duplicated, e.g. by
-                    // copying the item in creative mode.
-                    return CreateTableMapDB(blockEntity, position, [GetMapPath(mapId)]);
-                }
-                if (isMissing)
-                {
-                    ListMapContents(blockEntity, mapDB);
-                    blockEntity.MarkDirty();
-                }
-                return mapDB;
-            }
-            catch (Exception ex)
-            {
-                CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Failed to open the map database of the table at {position}: {ex}");
-                return null;
-            }
-        }
-
-        private string GetMapPath(string name)
-        {
-            return Path.Combine(GamePaths.DataPath, "ModData", CoreServerAPI.World.SavegameIdentifier, CartographyTableConstants.MOD_ID, name + ".db");
-        }
-
-        private ServerMapDB OpenMapDB(string mapId)
-        {
-            if (tableDBConnections.TryGetValue(mapId, out ServerMapDB openMapDB))
-            {
-                return openMapDB;
-            }
-
-            string mapPath = GetMapPath(mapId);
-            GamePaths.EnsurePathExists(Path.GetDirectoryName(mapPath));
-            KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"Initializing map database at {mapPath}");
-            ServerMapDB mapDB = new(CoreServerAPI);
-            string error = null;
-            mapDB.OpenOrCreate(mapPath, ref error, true, true, false);
-            if (error != null)
-            {
-                mapDB.Dispose();
-                throw new IOException(error);
-            }
-            tableDBConnections.Add(mapId, mapDB);
-            return mapDB;
-        }
-
-        private ServerMapDB CreateTableMapDB(BlockEntityCartographyTable blockEntity, string position, List<string> mapsToCopy)
-        {
-            string mapId = Guid.NewGuid().ToString("N");
-            try
-            {
-                ServerMapDB mapDB = OpenMapDB(mapId);
-                foreach (string path in mapsToCopy)
-                {
-                    CoreServerAPI.Logger.Notification($"{CartographyTableConstants.MAP_EVENT} Copying map database {path} for the table at {position}");
-                    mapDB.CopyFrom(path);
-                }
-                mapDB.SetTablePosition(position);
-
-                if (!blockEntity.Map.Empty)
-                {
-                    ListMapContents(blockEntity, mapDB);
-                }
-                blockEntity.Map.MapId = mapId;
-                blockEntity.MarkDirty();
-                return mapDB;
-            }
-            catch
-            {
-                // Leave no partial copy behind: the table keeps its data and tries again.
-                DeleteMapDB(mapId);
-                throw;
-            }
+            CartographyMap map = blockEntity.Map;
+            return new TableMapRequest(
+                tableMapKeys.GetValue(blockEntity, _ => new TableMapKey()),
+                map.MapId,
+                blockEntity.Pos.ToString(),
+                map.Empty,
+                map.MapId == null && !map.Empty ? GetOldMapNames(blockEntity.Block) : []);
         }
 
         /// <summary>
         /// The databases an old table may have used: the one for its current block, and the
         /// one for the same block with or without the quill.
         /// </summary>
-        private List<string> GetOldMapPaths(Block block)
+        private List<string> GetOldMapNames(Block block)
         {
-            List<string> paths = [GetMapPath(block.Id.ToString())];
+            List<string> names = [block.Id.ToString()];
             if (block.Variant["state"] is string state)
             {
                 Block otherBlock = CoreServerAPI.World.GetBlock(block.CodeWithVariant("state", state == "filled" ? "empty" : "filled"));
                 if (otherBlock != null)
                 {
-                    paths.Add(GetMapPath(otherBlock.Id.ToString()));
+                    names.Add(otherBlock.Id.ToString());
                 }
             }
-            return [.. paths.Where(File.Exists)];
+            return names;
         }
 
-        /// <summary>
-        /// Makes the table list what is really in its database. Players don't upload the
-        /// pieces a table lists, so listing a missing one would make it unrecoverable.
-        /// </summary>
-        private static void ListMapContents(BlockEntityCartographyTable blockEntity, ServerMapDB mapDB)
+        private static void ListMapContents(BlockEntityCartographyTable blockEntity, TableMapContents contents)
         {
-            blockEntity.UpdateMapExploredAreasIds(mapDB.GetKnownMapPieceIds(), markDirty: false);
-            blockEntity.UpdateMapWaypointCount(mapDB.GetSharedWaypointsCount(), markDirty: false);
-            blockEntity.SetPalantirWaypointPositions(mapDB.GetPalantirWaypointPositions(), markDirty: false);
-        }
-
-        private void DeleteMapDB(string mapId)
-        {
-            if (tableDBConnections.Remove(mapId, out ServerMapDB mapDB))
-            {
-                mapDB.Dispose();
-            }
-            File.Delete(GetMapPath(mapId));
+            blockEntity.UpdateMapExploredAreasIds(contents.PieceIds, markDirty: false);
+            blockEntity.UpdateMapWaypointCount(contents.WaypointCount, markDirty: false);
+            blockEntity.SetPalantirWaypointPositions(contents.PalantirWaypoints, markDirty: false);
         }
 
 		public WaypointMapLayer WaypointMapLayer
@@ -225,6 +238,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
 			tableMapManager = new TableMapManager(CoreServerAPI);
 			serverWaypointManager = new ServerWaypointManager(CoreServerAPI);
+			mapWorker = StartMapWorker();
 
 			RegisterChannels();
 		}
@@ -258,58 +272,55 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             }
         }
 
-        private void OnUploadThreadStart()
-        {
-            
-        }
-
         internal void OnMapUploadRequest(IServerPlayer fromPlayer, MapSyncPacket packet)
 		{
-            // Thread thread = TyronThreadPool.CreateDedicatedThread(new ThreadStart(OnUploadThreadStart), $"{CartographyTableConstants.MOD_ID}_{packet.BlockPos}");
-            // thread.Start();
-            if (!uploadedChunks.ContainsKey(fromPlayer.PlayerUID))
-            {
-                uploadedChunks[fromPlayer.PlayerUID] = 0;
-            }
-            uploadedChunks[fromPlayer.PlayerUID] += packet.Pieces.Count;
-
             BlockEntityCartographyTable blockEntity = (BlockEntityCartographyTable) CoreServerAPI.World.BlockAccessor.GetBlockEntity(packet.BlockPos);
             if (blockEntity == null)
             {
                 CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Cannot upload map for null blockentity!");
                 return;
             }
-            ServerMapDB mapDB = GetTableMapDB(blockEntity);
-            if (mapDB == null)
-            {
-                CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error while initializing server mapDB!");
-                return;
-            }
             // A player who started at almost the same time as another may already have sent
             // some pieces: they are valid, so keep them without reserving the table.
             TryStartUse(fromPlayer, blockEntity, CartographyAction.UploadMap);
-            if (blockEntity.IsAdvanced)
-            {
-                tableMapManager.UpdateMap(fromPlayer, packet, mapDB);
-            }
 
-            if (!packet.IsFinalBatch)
+            if (packet.IsFinalBatch)
             {
-                unfinishedUploads[fromPlayer.PlayerUID] = packet.BlockPos;
-
-                // Stage 2: confirm to the client that the server absorbed this batch,
-                // so it can send the next one (backpressure).
-                if (packet.RequestAck)
-                {
-                    CoreServerAPI.Network.GetChannel(CartographyTableConstants.CHANNEL_UPLOAD_TO_SERVER)
-                        .SendPacket(new MapTransferAckPacket(packet.BlockPos, packet.Pieces.Count), [fromPlayer]);
-                }
+                unfinishedUploads.Remove(fromPlayer.PlayerUID);
+                FinalizeUpload(packet, blockEntity, fromPlayer);
                 return;
             }
 
-            unfinishedUploads.Remove(fromPlayer.PlayerUID);
-            FinalizeUpload(packet, blockEntity, fromPlayer, mapDB);
+            unfinishedUploads[fromPlayer.PlayerUID] = packet.BlockPos;
+            bool isAdvanced = blockEntity.IsAdvanced;
+            RunOnTableMap(
+                blockEntity,
+                mapDB =>
+                {
+                    if (isAdvanced)
+                    {
+                        tableMapManager.UpdateMap(fromPlayer, packet, mapDB);
+                    }
+                    return true;
+                },
+                _ =>
+                {
+                    CountUploadedChunks(fromPlayer, packet);
+
+                    // Stage 2: confirm to the client that the server saved this batch, so it
+                    // can send the next one (backpressure).
+                    if (packet.RequestAck)
+                    {
+                        CoreServerAPI.Network.GetChannel(CartographyTableConstants.CHANNEL_UPLOAD_TO_SERVER)
+                            .SendPacket(new MapTransferAckPacket(packet.BlockPos, packet.Pieces.Count), [fromPlayer]);
+                    }
+                });
 		}
+
+        private void CountUploadedChunks(IServerPlayer fromPlayer, MapSyncPacket packet)
+        {
+            uploadedChunks[fromPlayer.PlayerUID] = uploadedChunks.GetValueOrDefault(fromPlayer.PlayerUID) + packet.Pieces.Count;
+        }
 
         /// <summary>
         /// Stage 2: a downloading client confirmed it absorbed a batch. Drives the next
@@ -324,8 +335,36 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             }
         }
 
-        private void FinalizeUpload(MapSyncPacket packet, BlockEntityCartographyTable blockEntity, IServerPlayer fromPlayer, ServerMapDB mapDB)
-        {          
+        private void FinalizeUpload(MapSyncPacket packet, BlockEntityCartographyTable blockEntity, IServerPlayer fromPlayer)
+        {
+            blockEntity.SetPlayerSyncToNow(fromPlayer, markDirty: false);
+            WaypointSnapshot waypoints = packet.IncludeWaypoints ? serverWaypointManager.TakeSnapshot(fromPlayer, blockEntity) : null;
+            bool isAdvanced = blockEntity.IsAdvanced;
+            RunOnTableMap(
+                blockEntity,
+                mapDB =>
+                {
+                    if (isAdvanced)
+                    {
+                        tableMapManager.UpdateMap(fromPlayer, packet, mapDB);
+                    }
+                    WaypointSyncResult waypointResult = waypoints == null ? new WaypointSyncResult(0,0,0,0) : serverWaypointManager.UpdateTableWaypoints(waypoints, mapDB);
+                    return (waypointResult, contents: TableMapContents.Read(mapDB));
+                },
+                saved =>
+                {
+                    CountUploadedChunks(fromPlayer, packet);
+                    OnUploadSaved(packet, blockEntity, fromPlayer, saved.waypointResult, saved.contents);
+                },
+                () =>
+                {
+                    uploadedChunks.Remove(fromPlayer.PlayerUID);
+                    blockEntity.EndUse(fromPlayer);
+                });
+        }
+
+        private void OnUploadSaved(MapSyncPacket packet, BlockEntityCartographyTable blockEntity, IServerPlayer fromPlayer, WaypointSyncResult waypointResult, TableMapContents contents)
+        {
             var stopwatch = Settings.VerboseDebug ? System.Diagnostics.Stopwatch.StartNew() : null;
 
             // One-shot block entity refresh: the explored id list is taken from the
@@ -333,15 +372,10 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             // upload session, instead of after every packet. The individual state updates
             // below share a single MarkDirty, so one upload finalization causes exactly
             // one block entity synchronization.
-            if (mapDB != null)
-            {
-                blockEntity.UpdateMapExploredAreasIds(mapDB.GetKnownMapPieceIds(), markDirty: false);
-            }
-            blockEntity.SetPlayerSyncToNow(fromPlayer, markDirty: false);
+            blockEntity.UpdateMapExploredAreasIds(contents.PieceIds, markDirty: false);
 
-            double km2 = uploadedChunks.TryGetValue(fromPlayer.PlayerUID, out var chunkCount) ? chunkCount * 0.001024 : 0;
-            uploadedChunks[fromPlayer.PlayerUID] = 0;
-            WaypointSyncResult waypointResult = packet.IncludeWaypoints ? serverWaypointManager.UpdateTableWaypoints(fromPlayer, packet.BlockPos, mapDB) : new WaypointSyncResult(0,0,0,0);
+            uploadedChunks.Remove(fromPlayer.PlayerUID, out int chunkCount);
+            double km2 = chunkCount * 0.001024;
 
             if (km2 == 0 && blockEntity.IsAdvanced)
             {
@@ -367,7 +401,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 blockEntity.EndUse(fromPlayer, markDirty: false);
                 blockEntity.MarkDirty();
                 stopwatch?.Stop();
-                KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={(mapDB?.KnownMapPieceCount ?? 0)} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
+                KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={contents.PieceIds.Count} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
                 return;
             }
 
@@ -396,35 +430,50 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             }
             KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting writing to false");
             blockEntity.EndUse(fromPlayer, markDirty: false);
-            blockEntity.UpdateMapWaypointCount(mapDB.GetSharedWaypointsCount(), markDirty: false);
-            blockEntity.SetPalantirWaypointPositions(mapDB.GetPalantirWaypointPositions(), markDirty: false);
+            blockEntity.UpdateMapWaypointCount(contents.WaypointCount, markDirty: false);
+            blockEntity.SetPalantirWaypointPositions(contents.PalantirWaypoints, markDirty: false);
             blockEntity.MarkDirty();
             stopwatch?.Stop();
-            KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={(mapDB?.KnownMapPieceCount ?? 0)} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
+            KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={contents.PieceIds.Count} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
         }
 
 		public void WipeTableMap(Block block, IPlayer byPlayer, BlockEntityCartographyTable blockEntity)
 		{
-            bool hadData = false;
-            ServerMapDB mapDB = GetTableMapDB(blockEntity);
-            KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"WipeTableMap blockId {block.Id} has mapDb {mapDB != null}");
-
-            if (mapDB != null)
+            // The game keeps asking until the table is empty.
+            if (!tablesBeingWiped.Add(blockEntity))
             {
-                hadData = mapDB.GetMapPieceCount() > 0 || mapDB.GetSharedWaypointsCount() > 0;
-                if (hadData)
-                {
-                    KsCartographyTableModSystem.DebugLog(CoreServerAPI, "map had data, wiping");
-                    mapDB.Wipe();
-                }
+                return;
             }
-			if (hadData)
-			{
-                KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, byPlayer, CartographyTableLangCodes.TABLE_MAP_WIPED);
-			}
-            blockEntity.UpdateMapWaypointCount(0);
-            blockEntity.UpdateMapExploredAreasIds([]);
-            blockEntity.EndUse(byPlayer);
+            KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"WipeTableMap blockId {block.Id}");
+            RunOnTableMap(
+                blockEntity,
+                mapDB =>
+                {
+                    bool hadData = mapDB.GetMapPieceCount() > 0 || mapDB.GetSharedWaypointsCount() > 0;
+                    if (hadData)
+                    {
+                        KsCartographyTableModSystem.DebugLog(CoreServerAPI, "map had data, wiping");
+                        mapDB.Wipe();
+                    }
+                    return hadData;
+                },
+                hadData =>
+                {
+                    tablesBeingWiped.Remove(blockEntity);
+                    if (hadData)
+                    {
+                        KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, byPlayer, CartographyTableLangCodes.TABLE_MAP_WIPED);
+                    }
+                    blockEntity.UpdateMapWaypointCount(0, markDirty: false);
+                    blockEntity.UpdateMapExploredAreasIds([], markDirty: false);
+                    blockEntity.EndUse(byPlayer, markDirty: false);
+                    blockEntity.MarkDirty();
+                },
+                () =>
+                {
+                    tablesBeingWiped.Remove(blockEntity);
+                    blockEntity.EndUse(byPlayer);
+                });
 		}
 
         /// <summary>
@@ -432,16 +481,18 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         /// </summary>
         public void CleanupMapData(BlockEntityCartographyTable blockEntity)
         {
-            // Must happen before closing the database, the downloads still read from it.
             EndDownloadSessions(session => session.Position.Equals(blockEntity.Pos));
 
-            if (IsMapOwner(blockEntity, out _))
+            // Runs after the work already queued for this table.
+            TableMapRequest request = MakeMapRequest(blockEntity);
+            tableMapKeys.Remove(blockEntity);
+            RunInBackground<object>(blockEntity.Pos, maps =>
             {
-                DeleteMapDB(blockEntity.Map.MapId);
-            }
+                maps.Delete(request);
+                return null;
+            }, onDone: null);
 
             // The table may still drop as an item, which must not list the deleted map.
-            blockEntity.EnsureMap();
             blockEntity.Map.MapId = null;
             blockEntity.UpdateMapExploredAreasIds([], markDirty: false);
             blockEntity.UpdateMapWaypointCount(0, markDirty: false);
@@ -453,34 +504,13 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         /// </summary>
         public void ReleaseMapData(BlockEntityCartographyTable blockEntity)
         {
-            if (IsMapOwner(blockEntity, out ServerMapDB mapDB))
+            TableMapRequest request = MakeMapRequest(blockEntity);
+            tableMapKeys.Remove(blockEntity);
+            RunInBackground<object>(blockEntity.Pos, maps =>
             {
-                mapDB.SetTablePosition(null);
-            }
-        }
-
-        /// <summary>
-        /// False for tables that have no map of their own yet: the ones never used since
-        /// they were placed, and duplicates still pointing to the map of the original.
-        /// </summary>
-        private bool IsMapOwner(BlockEntityCartographyTable blockEntity, out ServerMapDB mapDB)
-        {
-            mapDB = null;
-            string mapId = blockEntity.Map?.MapId;
-            if (mapId == null || !File.Exists(GetMapPath(mapId)))
-            {
-                return false;
-            }
-            try
-            {
-                mapDB = OpenMapDB(mapId);
-                return mapDB.TablePosition == blockEntity.Pos.ToString();
-            }
-            catch (Exception ex)
-            {
-                CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Failed to open the map database of the table at {blockEntity.Pos}: {ex}");
-                return false;
-            }
+                maps.Release(request);
+                return null;
+            }, onDone: null);
         }
 
 		public void MarkWaypointDeleted(IServerPlayer fromPlayer, int index)
@@ -505,28 +535,21 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
         public void Dispose()
         {
+            // Finish saving before the server stops. The results can't be handled anymore.
+            isStopping = true;
+            mapWorker.Complete();
             try
             {
-                var connections = tableDBConnections.Values.ToList();
-                tableDBConnections.Clear();
-                foreach (var connection in connections)
+                if (!mapWorker.Completion.Wait(STOP_TIMEOUT_MS))
                 {
-                    try
-                    {
-                        connection?.Close();
-                        connection?.Dispose();
-                    }
-                    catch (Exception ex)
-                    {
-                        CoreServerAPI.Logger.Error("Error disposing map database: {0}", ex);
-                    }
+                    CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Some map data could not be saved in time before stopping.");
                 }
             }
-            catch (InvalidOperationException)
+            catch (AggregateException ex)
             {
-                tableDBConnections.Clear();
-                CoreServerAPI.Logger.Warning("Map database connections were modified during disposal; some SQLite connections may not have been closed cleanly.");
+                CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error while closing the map databases: {ex}");
             }
+            mapWorker.Dispose();
         }
 
         internal bool HasCartographyDownloadSession(IPlayer byPlayer, BlockPos blockPos)
@@ -541,11 +564,6 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             {
                 return false;
             }
-            ServerMapDB mapDB = GetTableMapDB(blockEntity);
-            if (mapDB == null)
-            {
-                return false;
-            }
             if (!TryStartUse(forPlayer, blockEntity, CartographyAction.DownloadMap))
             {
                 return false;
@@ -557,23 +575,65 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             // not downloaded yet into memory here, which on a large table (450k+
             // pieces) stalled the server for the duration of a full-database read
             // and allocated over a gigabyte of RAM at session start.
-            MapTransferSession session;
+            MapTransferSession session = null;
+            WaypointSyncResult noWaypoints = new(0,0,0,0);
             if (blockEntity.IsAdvanced)
             {
-                ServerMapDB db = mapDB;
-                IPlayer player = forPlayer;
-                MapPiecePageFetcher pageFetcher = (lastPosition, limit) => db.GetNewMapPiecesForPlayerPage(player, lastPosition, limit);
-                WaypointSyncResult waypointSyncResult = Settings.WaypointDownload ? serverWaypointManager.UpdatePlayerWaypoints(forPlayer, blockEntity, mapDB) : new WaypointSyncResult(0,0,0,0);
-                session = new MapTransferSession(forPlayer, block, blockPos, action, world, CoreServerAPI, pageFetcher, MapTransferSession.DefaultPageSize, waypointSyncResult, mapDB);
+                MapPiecePage RequestPage(ulong lastPosition, int limit)
+                {
+                    RunOnTableMap(
+                        blockEntity,
+                        mapDB => mapDB.GetNewMapPiecesForPlayerPage(forPlayer, lastPosition, limit),
+                        page => session.OnPageFetched(page),
+                        () => AbortDownload(sessionId, session, blockEntity));
+                    return null; // delivered to the session later
+                }
+                void MarkAsDownloaded(Dictionary<FastVec2i, MapPieceDB> pieces)
+                {
+                    RunOnTableMap(blockEntity, mapDB =>
+                    {
+                        mapDB.SetMapPiecesForPlayer(pieces, forPlayer);
+                        return true;
+                    });
+                }
+                session = new MapTransferSession(forPlayer, block, blockPos, action, world, CoreServerAPI, RequestPage, MapTransferSession.DefaultPageSize, noWaypoints, MarkAsDownloaded);
             }
             else
             {
-                WaypointSyncResult waypointSyncResult = Settings.WaypointDownload ? serverWaypointManager.UpdatePlayerWaypoints(forPlayer, blockEntity, mapDB) : new WaypointSyncResult(0,0,0,0);
-                session = new MapTransferSession(forPlayer, block, blockPos, action, world, [], CoreServerAPI, waypointSyncResult, mapDB);
+                session = new MapTransferSession(forPlayer, block, blockPos, action, world, [], CoreServerAPI, noWaypoints);
             }
             activeSessions.Add(sessionId, session);
-            session.SendFirstBatch();
+
+            // The session exists right away, so the table stays in use while its map is
+            // opened, and starts sending when the waypoints are ready.
+            WaypointSnapshot waypoints = Settings.WaypointDownload ? serverWaypointManager.TakeSnapshot(forPlayer, blockEntity) : null;
+            RunOnTableMap(
+                blockEntity,
+                mapDB => waypoints == null ? null : serverWaypointManager.GetPlayerChanges(waypoints, mapDB),
+                changes =>
+                {
+                    if (session.IsComplete)
+                    {
+                        return; // the player disconnected
+                    }
+                    if (changes != null)
+                    {
+                        session.WaypointSyncResult = serverWaypointManager.UpdatePlayerWaypoints(forPlayer, changes);
+                    }
+                    session.SendFirstBatch();
+                },
+                () => AbortDownload(sessionId, session, blockEntity));
             return true;
+        }
+
+        private void AbortDownload(string sessionId, MapTransferSession session, BlockEntityCartographyTable blockEntity)
+        {
+            if (activeSessions.Get(sessionId) == session)
+            {
+                activeSessions.Remove(sessionId);
+                blockEntity.EndUse(session.Player);
+            }
+            session.Dispose();
         }
 
         internal bool ContinueCartographyDownloadSession(IPlayer byPlayer, float secondsUsed, Block block, BlockEntityCartographyTable blockEntity)
@@ -633,7 +693,6 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         /// </summary>
         private void CleanupUnfinishedUpload(IServerPlayer player)
         {
-            uploadedChunks.Remove(player.PlayerUID);
             if (!unfinishedUploads.Remove(player.PlayerUID, out BlockPos blockPos))
             {
                 return;
@@ -641,16 +700,24 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
             if (CoreServerAPI.World.BlockAccessor.GetBlockEntity(blockPos) is not BlockEntityCartographyTable blockEntity)
             {
+                uploadedChunks.Remove(player.PlayerUID);
                 return;
             }
 
-            ServerMapDB mapDB = blockEntity.IsAdvanced ? GetTableMapDB(blockEntity) : null;
-            if (mapDB != null)
-            {
-                blockEntity.UpdateMapExploredAreasIds(mapDB.GetKnownMapPieceIds(), markDirty: false);
-            }
-            blockEntity.EndUse(player, markDirty: false);
-            blockEntity.MarkDirty();
+            // Queued after the batches still being saved, so it lists and counts them too.
+            bool isAdvanced = blockEntity.IsAdvanced;
+            RunOnTableMap(
+                blockEntity,
+                mapDB => isAdvanced ? mapDB.GetKnownMapPieceIds() : null,
+                pieceIds =>
+                {
+                    uploadedChunks.Remove(player.PlayerUID);
+                    if (pieceIds != null)
+                    {
+                        blockEntity.UpdateMapExploredAreasIds(pieceIds);
+                    }
+                },
+                () => uploadedChunks.Remove(player.PlayerUID));
         }
 
         /// <summary>
@@ -677,6 +744,10 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error cleaning up upload for player {player.PlayerUID}: {ex}");
             }
 
+            foreach (MapTransferSession session in activeSessions.Values.Where(session => session.Player.PlayerUID == player.PlayerUID && !session.HasStarted))
+            {
+                session.IsComplete = true; // nobody is left to send anything to
+            }
             EndDownloadSessions(session => session.Player.PlayerUID == player.PlayerUID);
 
             if (lastUsedTables.Remove(player.PlayerUID, out BlockPos blockPos)
