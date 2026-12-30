@@ -442,9 +442,17 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             // Only cleanup if creative mode or no player (fire/explosion)
             bool shouldCleanup = byPlayer?.WorldData?.CurrentGameMode == EnumGameMode.Creative || byPlayer == null;
 
-            if (shouldCleanup)
+            // The client calls this too, and in singleplayer it can reach the server's service.
+            if (world.Side == EnumAppSide.Server && FindBlockEntity(world, pos) is BlockEntityCartographyTable beTable)
             {
-                KsCartographyTableModSystem.ServerCartographyService?.CleanupMapData(this);
+                if (shouldCleanup)
+                {
+                    KsCartographyTableModSystem.ServerCartographyService?.CleanupMapData(beTable);
+                }
+                else
+                {
+                    KsCartographyTableModSystem.ServerCartographyService?.ReleaseMapData(beTable);
+                }
             }
 
             base.OnBlockBroken(world, pos, byPlayer, dropQuantityMultiplier);

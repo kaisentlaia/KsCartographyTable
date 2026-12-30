@@ -246,7 +246,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 return SendFinalBatch();
             }
 
-            MapSyncPacket packet = new(remainingBatches.Dequeue(), Block, Position);
+            MapSyncPacket packet = new(remainingBatches.Dequeue(), Position);
             packet.RequestAck = requestAck;
             SendPacket(packet);
 
@@ -342,13 +342,13 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             if (pageFetcher == null && remainingBatches.Count > 0)
             {
                 // In-memory mode: deliver what is left in the final packet (legacy behavior).
-                packet = new MapSyncPacket(remainingBatches.Dequeue(), Block, Position, true, WaypointSyncResult, includeWaypoints);
+                packet = new MapSyncPacket(remainingBatches.Dequeue(), Position, true, WaypointSyncResult, includeWaypoints);
             }
             else
             {
                 // Paged mode: unsent look-ahead pieces are simply re-transferred in a
                 // future session, so the final packet stays small.
-                packet = new MapSyncPacket([], Block, Position, true, WaypointSyncResult, includeWaypoints);
+                packet = new MapSyncPacket([], Position, true, WaypointSyncResult, includeWaypoints);
             }
             SendPacket(packet);
             IsComplete = true;

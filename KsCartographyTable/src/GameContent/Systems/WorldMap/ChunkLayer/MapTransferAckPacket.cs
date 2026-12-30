@@ -1,4 +1,5 @@
 using ProtoBuf;
+using Vintagestory.API.MathTools;
 
 namespace Kaisentlaia.KsCartographyTableMod.GameContent
 {
@@ -12,16 +13,16 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
     public class MapTransferAckPacket
     {
         [ProtoMember(1)]
-        public string BlockId { get; set; } = "";
+        public BlockPos BlockPos { get; set; }
 
         [ProtoMember(2)]
         public int PieceCount { get; set; }
 
         public MapTransferAckPacket() { }
 
-        public MapTransferAckPacket(string blockId, int pieceCount)
+        public MapTransferAckPacket(BlockPos blockPos, int pieceCount)
         {
-            BlockId = blockId;
+            BlockPos = blockPos;
             PieceCount = pieceCount;
         }
     }

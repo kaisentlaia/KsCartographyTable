@@ -7,6 +7,12 @@ using Vintagestory.API.MathTools;
 namespace Kaisentlaia.KsCartographyTableMod.GameContent
 {
     public class CartographyMap {
+        /// <summary>
+        /// Id of the table's own map, which names its database on the server. Null until
+        /// the table is first used.
+        /// </summary>
+        public string MapId { get; set; }
+
         private List<ulong> exploredAreasIds = new List<ulong>();
         public List<ulong> ExploredAreasIds
         {
@@ -69,6 +75,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         public void Serialize(ITreeAttribute tree)
         {
+            if (MapId != null)
+            {
+                tree.SetString("MapId", MapId);
+            }
             try
             {
                 tree.SetString("WaypointCount", JsonUtil.ToString(WaypointCount));
@@ -145,6 +155,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         public void Deserialize(ITreeAttribute tree)
         {
+            // It becomes a file name, and creative players can send items with any data.
+            string mapId = tree.GetString("MapId");
+            MapId = Guid.TryParseExact(mapId, "N", out _) ? mapId : null;
+
             try
             {
                 if (tree.HasAttribute("WaypointCount"))

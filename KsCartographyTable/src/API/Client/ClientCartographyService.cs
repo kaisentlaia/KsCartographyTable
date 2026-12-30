@@ -138,7 +138,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
             if (packet.RequestAck)
             {
                 CoreClientAPI.Network.GetChannel(CartographyTableConstants.CHANNEL_DOWNLOAD_TO_CLIENT)
-                    .SendPacket(new MapTransferAckPacket(packet.BlockId, packet.Pieces.Count));
+                    .SendPacket(new MapTransferAckPacket(packet.BlockPos, packet.Pieces.Count));
             }
 
             if (!packet.IsFinalBatch) return;
@@ -207,23 +207,19 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
             CoreClientAPI.Network.GetChannel(CartographyTableConstants.CHANNEL_SEND_TO_PALANTIR).SendPacket(palantirTravel);
         }
 
-        internal bool HasCartographyUploadSession(IPlayer byPlayer, Block block)
+        internal bool HasCartographyUploadSession(IPlayer byPlayer, BlockPos blockPos)
         {
-            if (block == null)
-            {
-                return false;
-            }
-            string sessionId = block.Id.ToString() + byPlayer.PlayerUID;
-            if (activeSessions.ContainsKey(sessionId))
-            {
-                return true;
-            }
-            return false;
+            return activeSessions.ContainsKey(GetMapTransferSessionId(byPlayer, blockPos));
+        }
+
+        private static string GetMapTransferSessionId(IPlayer byPlayer, BlockPos blockPos)
+        {
+            return $"{blockPos}/{byPlayer.PlayerUID}";
         }
 
         internal bool StartCartographyUploadSession(CartographyAction action, IWorldAccessor world, IPlayer byPlayer, BlockPos blockPos, Block block, BlockEntityCartographyTable blockEntity)
         {
-            string sessionId = block.Id.ToString() + byPlayer.PlayerUID;
+            string sessionId = GetMapTransferSessionId(byPlayer, blockPos);
             if (activeSessions.ContainsKey(sessionId))
             {
                 KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"session already exists");
@@ -243,9 +239,9 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
             return true;
         }
 
-        internal bool ContinueCartographyUploadSession(IPlayer byPlayer, float secondsUsed, Block block)
+        internal bool ContinueCartographyUploadSession(IPlayer byPlayer, float secondsUsed, BlockPos blockPos)
         {
-            string sessionId = block.Id.ToString() + byPlayer.PlayerUID;
+            string sessionId = GetMapTransferSessionId(byPlayer, blockPos);
 
             if (!activeSessions.ContainsKey(sessionId))
             {
@@ -266,7 +262,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
 
         internal void EndCartographyUploadSession(IPlayer byPlayer, Block block,  BlockEntityCartographyTable blockEntity)
         {
-            string sessionId = block.Id.ToString() + byPlayer.PlayerUID;
+            string sessionId = GetMapTransferSessionId(byPlayer, blockEntity.Pos);
 
             if (activeSessions.ContainsKey(sessionId))
             {
@@ -285,7 +281,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
         /// </summary>
         public void OnUploadAck(MapTransferAckPacket ack)
         {
-            string sessionId = ack.BlockId + CoreClientAPI.World.Player.PlayerUID;
+            string sessionId = GetMapTransferSessionId(CoreClientAPI.World.Player, ack.BlockPos);
             if (activeSessions.TryGetValue(sessionId, out MapTransferSession session))
             {
                 session.OnAckReceived();

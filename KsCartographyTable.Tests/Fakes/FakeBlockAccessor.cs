@@ -29,6 +29,9 @@ public class FakeBlockAccessor(BlockEntity fakeBlockEntity) : IBlockAccessor
 
     private readonly BlockEntity blockEntity = fakeBlockEntity;
 
+    /// <summary> Block entities at specific positions; any other position returns the main one. </summary>
+    public Dictionary<BlockPos, BlockEntity> OtherBlockEntities { get; } = [];
+
     public void BreakBlock(BlockPos pos, IPlayer byPlayer, float dropQuantityMultiplier = 1)
     {
         throw new NotImplementedException();
@@ -91,12 +94,12 @@ public class FakeBlockAccessor(BlockEntity fakeBlockEntity) : IBlockAccessor
 
     public BlockEntity GetBlockEntity(BlockPos position)
     {
-        return blockEntity;
+        return OtherBlockEntities.GetValueOrDefault(position, blockEntity);
     }
 
     public T GetBlockEntity<T>(BlockPos position) where T : BlockEntity
     {
-        return blockEntity as T;
+        return GetBlockEntity(position) as T;
     }
 
     public int GetBlockId(BlockPos pos)

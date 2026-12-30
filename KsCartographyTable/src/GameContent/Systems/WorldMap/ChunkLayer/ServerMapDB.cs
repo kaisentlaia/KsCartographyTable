@@ -20,9 +20,6 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		[ProtoMember(2)]
 		public bool IsFinalBatch { get; set; } = false;
 
-		[ProtoMember(3)]
-		public string BlockId { get; set; } = "";
-
 		[ProtoMember(4)]
 		public BlockPos BlockPos { get; set; } = null;
 
@@ -41,20 +38,18 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		public bool RequestAck { get; set; }
 		public MapSyncPacket() { }
 
-		public MapSyncPacket(Dictionary<FastVec2i, MapPieceDB> pieces, Block block, BlockPos blockPos) 
+		public MapSyncPacket(Dictionary<FastVec2i, MapPieceDB> pieces, BlockPos blockPos) 
 		{
 			Pieces = pieces;
-			BlockId = block.Id.ToString();
 			BlockPos = blockPos;
 			IsFinalBatch = false;
             WaypointSyncResult = null;
 			IncludeWaypoints = false;
 		}
 
-		public MapSyncPacket(Dictionary<FastVec2i, MapPieceDB> pieces, Block block, BlockPos blockPos, bool isFinalBatch, WaypointSyncResult waypointSyncResult, bool includeWaypoints) 
+		public MapSyncPacket(Dictionary<FastVec2i, MapPieceDB> pieces, BlockPos blockPos, bool isFinalBatch, WaypointSyncResult waypointSyncResult, bool includeWaypoints) 
 		{
 			Pieces = pieces;
-			BlockId = block.Id.ToString();
 			BlockPos = blockPos;
 			IsFinalBatch = isFinalBatch;
             WaypointSyncResult = waypointSyncResult;
@@ -90,6 +85,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		readonly HashSet<ulong> knownMapPieceIds = [];
 
 		public int KnownMapPieceCount => knownMapPieceIds.Count;
+
+		/// <summary>
+		/// Position of the table that owns this map. Null while the table is an item.
+		/// </summary>
+		public string TablePosition { get; private set; }
 
 		public ServerMapDB(ICoreAPI coreApi) : base(coreApi.World.Logger)
 		{
@@ -166,6 +166,12 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 				// Load the id cache once, when the database is opened. Never inside the
 				// per-packet upload path.
 				LoadKnownMapPieceIds();
+
+				using (SqliteCommand getTablePositionCmd = sqliteConn.CreateCommand())
+				{
+					getTablePositionCmd.CommandText = "SELECT position FROM tableposition";
+					TablePosition = getTablePositionCmd.ExecuteScalar() as string;
+				}
 
 				setPlayerExploredMapPieceCmd = sqliteConn.CreateCommand();
 				setPlayerExploredMapPieceCmd.CommandText = "INSERT OR IGNORE INTO playerchunkmapping (position, playerId) VALUES (@pos, @uid)";
@@ -292,6 +298,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 				using SqliteCommand sqliteCommand5 = sqliteConn.CreateCommand();
 				sqliteCommand5.CommandText = "CREATE TABLE IF NOT EXISTS sharedwaypoints (guid text NOT NULL, parentGuid text, owningPlayerUid text NOT NULL, position text NOT NULL, title text NOT NULL, icon text NOT NULL, color integer NOT NULL, pinned integer NOT NULL, deleted integer NOT NULL, lastUpdated integer NOT NULL, PRIMARY KEY (guid));";
 				sqliteCommand5.ExecuteNonQuery();
+
+				using SqliteCommand sqliteCommand6 = sqliteConn.CreateCommand();
+				sqliteCommand6.CommandText = "CREATE TABLE IF NOT EXISTS tableposition (position text NOT NULL);";
+				sqliteCommand6.ExecuteNonQuery();
 			}
 		}
 
@@ -691,6 +701,65 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			}
 
 			return matchingWaypoint;
+		}
+
+		public void SetTablePosition(string position)
+		{
+			using SqliteTransaction sqliteTransaction = sqliteConn.BeginTransaction();
+			using SqliteCommand cmd = sqliteConn.CreateCommand();
+			cmd.Transaction = sqliteTransaction;
+			cmd.CommandText = "DELETE FROM tableposition";
+			cmd.ExecuteNonQuery();
+			if (position != null)
+			{
+				cmd.CommandText = "INSERT INTO tableposition (position) VALUES (@position)";
+				cmd.Parameters.AddWithValue("@position", position);
+				cmd.ExecuteNonQuery();
+			}
+			sqliteTransaction.Commit();
+			TablePosition = position;
+		}
+
+		/// <summary>
+		/// Adds everything stored in another map database to this one. What is already here
+		/// is kept, and the other database is not changed.
+		/// </summary>
+		public void CopyFrom(string path)
+		{
+			using SqliteCommand cmd = sqliteConn.CreateCommand();
+			// Copying a large map can take longer than the default timeout.
+			cmd.CommandTimeout = 0;
+			cmd.CommandText = "ATTACH DATABASE @path AS source";
+			cmd.Parameters.AddWithValue("@path", path);
+			cmd.ExecuteNonQuery();
+			cmd.Parameters.Clear();
+			try
+			{
+				using SqliteTransaction sqliteTransaction = sqliteConn.BeginTransaction();
+				cmd.Transaction = sqliteTransaction;
+				foreach ((string table, string columns) in new[]
+				{
+					("mappiece", "position, data"),
+					("playerchunkmapping", "playerId, position"),
+					("sharedwaypoints", "guid, parentGuid, owningPlayerUid, position, title, icon, color, pinned, deleted, lastUpdated")
+				})
+				{
+					// Early 2.0 builds did not create all the tables.
+					cmd.CommandText = $"SELECT COUNT(*) FROM source.sqlite_master WHERE type='table' AND name='{table}'";
+					if (Convert.ToInt32(cmd.ExecuteScalar()) == 0) continue;
+
+					cmd.CommandText = $"INSERT OR IGNORE INTO main.{table} ({columns}) SELECT {columns} FROM source.{table}";
+					cmd.ExecuteNonQuery();
+				}
+				sqliteTransaction.Commit();
+			}
+			finally
+			{
+				cmd.Transaction = null;
+				cmd.CommandText = "DETACH DATABASE source";
+				cmd.ExecuteNonQuery();
+			}
+			LoadKnownMapPieceIds();
 		}
 
 		public void Wipe()

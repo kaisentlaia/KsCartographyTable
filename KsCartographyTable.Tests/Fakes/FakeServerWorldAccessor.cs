@@ -115,9 +115,11 @@ public class FakeServerWorldAccessor(string fakeSavegameIdentifier, IBlockAccess
         throw new NotImplementedException();
     }
 
+    public List<Block> RegisteredBlocks { get; } = [];
+
     public Block GetBlock(AssetLocation blockCode)
     {
-        throw new NotImplementedException();
+        return RegisteredBlocks.Find(block => block.Code.Equals(blockCode));
     }
 
     public IBlockAccessor GetBlockAccessor(bool synchronize, bool relight, bool strict, bool debug = false)
