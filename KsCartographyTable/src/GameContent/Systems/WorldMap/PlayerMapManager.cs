@@ -102,11 +102,16 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             return low;
         }
 
-        internal void SaveMapPieces(Dictionary<FastVec2i, MapPieceDB> pieces)
+        /// <summary>
+        /// Saves the downloaded pieces. FastMap patches this method to save them itself, and
+        /// finds it by name: don't rename this class, the method, its parameter or
+        /// MapSyncPacket.Pieces, and keep a single parameter.
+        /// </summary>
+        internal void UpdateMap(MapSyncPacket packet)
         {
-            if (pieces.Count > 0)
+            if (packet.Pieces.Count > 0)
             {
-                PlayerMapDb.SetMapPieces(pieces);
+                PlayerMapDb.SetMapPieces(packet.Pieces);
             }
         }
 

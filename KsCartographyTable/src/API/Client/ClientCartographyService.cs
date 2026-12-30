@@ -140,7 +140,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
                 playerMap =>
                 {
                     var stopwatch = Settings.VerboseDebug ? System.Diagnostics.Stopwatch.StartNew() : null;
-                    playerMap.SaveMapPieces(packet.Pieces);
+                    playerMap.UpdateMap(packet);
                     if (stopwatch != null)
                     {
                         KsCartographyTableModSystem.DebugLog(CoreClientAPI,

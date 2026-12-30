@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using HarmonyLib;
 using Kaisentlaia.KsCartographyTableMod.API.Client;
 using Kaisentlaia.KsCartographyTableMod.API.Common;
 using Kaisentlaia.KsCartographyTableMod.GameContent;
@@ -270,5 +271,57 @@ public class ClientBackgroundMapWorkShould
         service.Dispose();
 
         Assert.That(CountSavedPieces(), Is.EqualTo(15));
+    }
+
+    // What the patch below received, and whether it takes over saving the pieces.
+    private static int piecesGivenToFastMap;
+    private static bool fastMapSavesThePieces;
+    private static PropertyInfo piecesProperty;
+
+    /// <summary>
+    /// Patches the mod exactly as FastMap (122.6.0) does. The names of the class, the method,
+    /// its parameter and the Pieces property all matter: FastMap looks for them.
+    /// </summary>
+    private static void InstallFastMapPatch(Harmony harmony)
+    {
+        Type type = AccessTools.TypeByName("Kaisentlaia.KsCartographyTableMod.GameContent.PlayerMapManager");
+        MethodInfo method = type?.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .FirstOrDefault(m => m.Name == "UpdateMap" && m.GetParameters().Length == 1);
+        Assert.That(method, Is.Not.Null, "FastMap can't find PlayerMapManager.UpdateMap, so its compatibility patch is not installed");
+        piecesProperty = method.GetParameters()[0].ParameterType.GetProperty("Pieces", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        Assert.That(piecesProperty, Is.Not.Null, "FastMap can't find the map pieces");
+        harmony.Patch(method, new HarmonyMethod(typeof(ClientBackgroundMapWorkShould).GetMethod(nameof(UpdateMapPrefix), BindingFlags.Static | BindingFlags.NonPublic)));
+    }
+
+    private static bool UpdateMapPrefix(object packet)
+    {
+        if (piecesProperty.GetValue(packet) is IReadOnlyDictionary<FastVec2i, MapPieceDB> pieces)
+        {
+            piecesGivenToFastMap += pieces.Count;
+        }
+        return !fastMapSavesThePieces;
+    }
+
+    [TestCase(true, 10, TestName = "GiveDownloadedPiecesToFastMap")]
+    [TestCase(false, 15, TestName = "SavePiecesThatFastMapDoesNotHandle")]
+    public void WorkWithFastMap(bool fastMapSaves, int expectedSavedPieces)
+    {
+        piecesGivenToFastMap = 0;
+        fastMapSavesThePieces = fastMapSaves;
+        Harmony harmony = new("test.fastmap.compat.kscartographytable");
+        try
+        {
+            InstallFastMapPatch(harmony);
+
+            ReceivePieces(5, isFinal: false);
+            RunUntil(() => CountAcks() == 1);
+
+            Assert.That(piecesGivenToFastMap, Is.EqualTo(5));
+            Assert.That(CountSavedPieces(), Is.EqualTo(expectedSavedPieces));
+        }
+        finally
+        {
+            harmony.UnpatchAll(harmony.Id);
+        }
     }
 }
