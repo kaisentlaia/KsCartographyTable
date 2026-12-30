@@ -343,6 +343,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         public void SetWritten(bool written, bool markDirty = true)
         {
+            if (Map.HasWrittenData == written)
+            {
+                return;
+            }
+
             Map.HasWrittenData = written;
             KsCartographyTableModSystem.DebugLog(Api, $"SetWritten {written} {Side}");
 

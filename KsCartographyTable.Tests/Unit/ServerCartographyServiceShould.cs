@@ -150,6 +150,61 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         Assert.That(fakeBlockEntity.Map.IsWriting, Is.False);
     }
 
+    /// <summary>
+    /// How many times the table was marked as changed. Each time, the game sends the whole
+    /// table (including every explored piece id) to all the clients nearby.
+    /// </summary>
+    private int CountTableSyncs()
+    {
+        return fakeBlockEntity.ReceivedCalls().Count(call => call.GetMethodInfo().Name == nameof(fakeBlockEntity.MarkDirty));
+    }
+
+    private void HoldAfterDownload(FakePlayer player, int steps)
+    {
+        for (int i = 0; i < steps; i++)
+        {
+            serverCartographyService.ContinueCartographyDownloadSession(player, i * 0.15f, fakeTable, fakeBlockEntity);
+        }
+    }
+
+    [Test]
+    public void NotKeepSyncingTheTableWhileThePlayerHoldsAfterADownload()
+    {
+        packets.ForEach(packet =>
+        {
+            serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
+        });
+        serverCartographyService.StartCartographyDownloadSession(CartographyAction.DownloadMap, fakeCoreServerApi.World, fakePlayer2, fakeTable, fakeBlockEntity.Pos, fakeBlockEntity);
+        Assert.That(serverCartographyService.GetMapTransferSession(fakePlayer2, fakeTable).IsComplete, Is.True);
+        HoldAfterDownload(fakePlayer2, 1);
+        Assert.That(fakeBlockEntity.Map.HasWrittenData, Is.True);
+        Assert.That(fakeBlockEntity.Map.IsWriting, Is.False);
+
+        fakeBlockEntity.ClearReceivedCalls();
+        HoldAfterDownload(fakePlayer2, 20);
+
+        Assert.That(CountTableSyncs(), Is.Zero, "nothing changes after the download is complete");
+    }
+
+    [Test]
+    public void SyncTheTableOnlyWhenItChangesAfterAnUpToDateDownload()
+    {
+        // The player who uploaded the map already has every piece.
+        packets.ForEach(packet =>
+        {
+            serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
+        });
+        serverCartographyService.StartCartographyDownloadSession(CartographyAction.DownloadMap, fakeCoreServerApi.World, fakePlayer1, fakeTable, fakeBlockEntity.Pos, fakeBlockEntity);
+        Assert.That(fakeBlockEntity.Map.HasWrittenData, Is.True, "still set by the upload");
+
+        fakeBlockEntity.ClearReceivedCalls();
+        HoldAfterDownload(fakePlayer1, 20);
+
+        Assert.That(fakeBlockEntity.Map.HasWrittenData, Is.False);
+        Assert.That(fakeBlockEntity.Map.IsWriting, Is.False);
+        Assert.That(CountTableSyncs(), Is.InRange(1, 2), "one sync per state change (written, writing) at most");
+    }
+
     [TearDown]
     public void CleanUp()
     {
