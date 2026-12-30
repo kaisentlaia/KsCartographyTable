@@ -38,13 +38,6 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         /// <summary> Default number of map pieces fetched per page in paged sessions. </summary>
         public const int DefaultPageSize = 512;
 
-        /// <summary>
-        /// How long a session waits for the ack of a sent batch before assuming the peer
-        /// is an older mod version (or the ack was lost) and falling back to
-        /// Settings.PacketDelay timer pacing.
-        /// </summary>
-        public const double AckFallbackSeconds = 2.0;
-
         public IPlayer Player { get; }
         public Block Block { get; }
         public BlockPos Position { get; }
@@ -64,9 +57,6 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         /// <summary> Number of batches sent but not yet acknowledged. </summary>
         public int UnackedBatches => unackedBatches;
 
-        /// <summary> True once the peer failed to ack at all and timer pacing took over. </summary>
-        public bool IsAckFlowBroken => ackFlowBroken;
-
         private Queue<Dictionary<FastVec2i, MapPieceDB>> remainingBatches;
         private readonly MapPiecePageFetcher pageFetcher;
         private readonly int pageSize;
@@ -74,10 +64,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         private ulong lastPagePosition;
         private bool pagesExhausted;
         private int unackedBatches;
-        private bool hasReceivedAck;
-        private bool ackFlowBroken;
         private string channel;
-        private double lastSendTime;
         private long? firstSendElapsedMs;
 
         /// <summary>
@@ -114,10 +101,8 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         /// <summary>
         /// Creates a paged session: pieces are fetched lazily through pageFetcher while
         /// the transfer runs, so neither side ever holds the whole map in memory. Each
-        /// batch requests an ack from the receiving side (backpressure): the next batch
-        /// is only sent once the previous one was processed. Peers on older mod
-        /// versions never ack, which the session detects after AckFallbackSeconds and
-        /// falls back to Settings.PacketDelay timer pacing.
+        /// batch requests an ack from the receiving side (backpressure): at most
+        /// Settings.MaxInFlightPackets batches are sent ahead of their acks.
         /// </summary>
         public MapTransferSession(
             IPlayer player,
@@ -181,12 +166,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             {
                 firstSendElapsedMs = World.ElapsedMilliseconds;
             }
-            lastSendTime = NowSeconds(lastSendTime);
 
             if (Api != null && Settings.VerboseDebug)
             {
                 KsCartographyTableModSystem.DebugLog(Api,
-                    $"[KCT Perf] Transfer batch: pieces={packet.Pieces.Count} sentTotal={SentChunkCount} unacked={unackedBatches} pacing={(ackFlowBroken ? "timer" : "ack")} final={packet.IsFinalBatch}");
+                    $"[KCT Perf] Transfer batch: pieces={packet.Pieces.Count} sentTotal={SentChunkCount} unacked={unackedBatches} final={packet.IsFinalBatch}");
             }
         }
 
@@ -209,7 +193,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             // the receiving side still pace it (it can never queue more than
             // Settings.MaxInFlightPackets batches).
             bool alive = SendNextBatch();
-            while (alive && requestAck && !ackFlowBroken && unackedBatches < Settings.MaxInFlightPackets)
+            while (alive && requestAck && unackedBatches < Settings.MaxInFlightPackets)
             {
                 alive = SendNextBatch();
             }
@@ -217,35 +201,17 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         }
 
         /// <summary>
-        /// Pacing gate used by the interaction loops. With ack flow, batches are driven
-        /// by OnAckReceived() instead of a timer; this only checks that the in-flight
-        /// window is full (waiting for acks) and the fallback timeout for peers on
-        /// older mod versions that never ack.
+        /// Pacing gate used by the interaction loops: sends nothing while the in-flight
+        /// window is full, however long the acks take. Client and server always run the
+        /// same mod version, so a missing ack means a slow peer, not one that never acks.
         /// </summary>
-        public bool TrySendNextBatch(double currentSeconds)
+        public bool TrySendNextBatch()
         {
-            double nowSeconds = NowSeconds(currentSeconds);
-
-            if (!ackFlowBroken)
+            if (unackedBatches >= Settings.MaxInFlightPackets)
             {
-                if (unackedBatches >= Settings.MaxInFlightPackets)
-                {
-                    if (hasReceivedAck || nowSeconds - lastSendTime < AckFallbackSeconds)
-                    {
-                        return true; // in-flight window full, waiting for acks
-                    }
-                    // Not a single ack within the timeout: the peer is an older
-                    // version that never acks. Fall back to timer pacing.
-                    ackFlowBroken = true;
-                    unackedBatches = 0;
-                }
-            }
-            else if (nowSeconds - lastSendTime < Settings.PacketDelay)
-            {
-                return true; // timer pacing for non-acking peers
+                return true; // in-flight window full, waiting for acks
             }
 
-            lastSendTime = nowSeconds;
             return SendNextBatch();
         }
 
@@ -253,22 +219,13 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         /// Called when the receiving side confirmed a batch. Opens a slot in the
         /// in-flight window and sends the next batch, giving the transfer true
         /// backpressure: the receiving side paces the transfer by its own absorb speed.
-        ///
-        /// Once any ack has been received, the session never falls back to timer
-        /// pacing: a slow-but-alive peer simply keeps the window full, which is the
-        /// backpressure working as intended.
         /// </summary>
         public void OnAckReceived()
         {
-            if (ackFlowBroken)
-            {
-                return;
-            }
             if (unackedBatches > 0)
             {
                 unackedBatches--;
             }
-            hasReceivedAck = true;
 
             if (Api != null && Settings.VerboseDebug)
             {
@@ -403,7 +360,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 long? nowElapsed = World?.ElapsedMilliseconds;
                 string duration = firstElapsed != null && nowElapsed != null ? $"{(nowElapsed.Value - firstElapsed.Value)}" : "?";
                 KsCartographyTableModSystem.DebugLog(Api,
-                    $"[KCT Perf] Transfer session complete: sentTotal={SentChunkCount} durationMs={duration} pacing={(ackFlowBroken ? "timer" : "ack")}");
+                    $"[KCT Perf] Transfer session complete: sentTotal={SentChunkCount} durationMs={duration}");
             }
             return false;
         }
@@ -422,16 +379,6 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         private void OnOversizedPiece(FastVec2i position, int bytes)
         {
             Api?.Logger.Warning($"{CartographyTableConstants.MAP_EVENT} Single map piece at {position.X},{position.Y} serializes to {bytes} bytes, above the {EffectiveTargetPacketBytes()} byte packet budget; sending it in its own packet");
-        }
-
-        private double NowSeconds(double fallbackSeconds)
-        {
-            IWorldAccessor world = World;
-            if (world != null)
-            {
-                return world.ElapsedMilliseconds / 1000.0;
-            }
-            return fallbackSeconds;
         }
 
         internal bool HasSentData()

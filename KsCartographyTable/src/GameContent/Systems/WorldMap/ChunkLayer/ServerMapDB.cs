@@ -34,9 +34,8 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
 		/// <summary>
 		/// Stage 2: set by the sending side of a transfer session (2.0.6+) to request an
-		/// ack of this batch from the receiver. Older peers ignore this unknown field,
-		/// never ack, and the sender falls back to timer pacing. Never set on final
-		/// batches (they end the session, nothing follows to pace).
+		/// ack of this batch from the receiver. Never set on final batches (they end
+		/// the session, nothing follows to pace).
 		/// </summary>
 		[ProtoMember(7)]
 		public bool RequestAck { get; set; }

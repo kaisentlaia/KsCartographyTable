@@ -13,8 +13,7 @@ namespace KsCartographyTable.test.Unit;
 
 /// <summary>
 /// Tests for the Stage 2 paged transfer sessions: lazy page fetching, ack-driven
-/// pacing with a graceful fallback to timer pacing for peers on older mod versions,
-/// at most one batch in flight, and always delivering a final batch.
+/// pacing, a bounded number of batches in flight, and always delivering a final batch.
 ///
 /// Sessions are created with a null Api: no packet is actually sent (no channel),
 /// but all batching, paging and pacing logic runs, which is what these tests cover.
@@ -35,7 +34,6 @@ public class MapTransferSessionShould
         Settings.Load();
         Settings.ChunksPerPacket = 25;
         Settings.TargetPacketBytes = 524288;
-        Settings.PacketDelay = 0.2;
         Settings.MaxInFlightPackets = 1;
         Settings.VerboseDebug = false;
 
@@ -200,42 +198,13 @@ public class MapTransferSessionShould
         Assert.That(session.IsAwaitingAck, Is.True);
         Assert.That(session.SentChunkCount, Is.EqualTo(300));
 
-        AdvanceClockMs(1_000);             // within the ack timeout
-        Assert.That(session.TrySendNextBatch(1.0), Is.True, "must wait for the ack instead of sending");
+        AdvanceClockMs(1_000);             // no ack yet
+        Assert.That(session.TrySendNextBatch(), Is.True, "must wait for the ack instead of sending");
         Assert.That(session.SentChunkCount, Is.EqualTo(300), "exactly one batch may be in flight");
 
         session.OnAckReceived();          // the peer absorbed the batch
         Assert.That(session.SentChunkCount, Is.EqualTo(600), "the ack must drive the next batch immediately");
         Assert.That(session.IsAwaitingAck, Is.True, "the ack-driven batch is itself awaiting its own ack");
-    }
-
-    [Test]
-    public void FallBackToTimerPacingWhenThePeerNeverAcks()
-    {
-        // Four pages of 300 pieces so the paced sends never reach the final batch.
-        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(1200)), pageSize: 300);
-
-        session.SendFirstBatch();          // awaiting ack (an old-version peer never acks)
-        Assert.That(session.IsAwaitingAck, Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(300));
-
-        AdvanceClockMs(1_000);             // within the ack timeout: wait
-        Assert.That(session.TrySendNextBatch(1.0), Is.True);
-        Assert.That(session.IsAwaitingAck, Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(300));
-
-        AdvanceClockMs(4_000);             // beyond the ack timeout: fall back to timer pacing
-        Assert.That(session.TrySendNextBatch(5.0), Is.True);
-        Assert.That(session.IsAckFlowBroken, Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(600), "the fallback send goes out immediately");
-
-        AdvanceClockMs(100);               // still inside PacketDelay (0.2s)
-        Assert.That(session.TrySendNextBatch(5.1), Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(600));
-
-        AdvanceClockMs(200);               // PacketDelay elapsed
-        Assert.That(session.TrySendNextBatch(5.3), Is.True);
-        Assert.That(session.SentChunkCount, Is.EqualTo(900));
     }
 
     [Test]
@@ -251,7 +220,7 @@ public class MapTransferSessionShould
         for (int i = 0; i < 15; i++)
         {
             AdvanceClockMs(100);
-            session.TrySendNextBatch(clockMilliseconds / 1000.0);
+            session.TrySendNextBatch();
         }
 
         Assert.That(session.SentChunkCount, Is.EqualTo(100), "no batch beyond the first may be in flight without an ack");
@@ -274,7 +243,7 @@ public class MapTransferSessionShould
         for (int i = 0; i < 10; i++)
         {
             AdvanceClockMs(100);
-            session.TrySendNextBatch(clockMilliseconds / 1000.0);
+            session.TrySendNextBatch();
         }
         Assert.That(session.SentChunkCount, Is.EqualTo(300));
 
@@ -289,7 +258,7 @@ public class MapTransferSessionShould
     }
 
     [Test]
-    public void NeverFallBackToTimerPacingOnceAnyAckWasReceived()
+    public void KeepWaitingWhenALaterAckIsSlow()
     {
         Settings.MaxInFlightPackets = 1;
 
@@ -302,12 +271,35 @@ public class MapTransferSessionShould
         Assert.That(session.SentChunkCount, Is.EqualTo(600));
 
         // The peer is slow: no ack for a long, long time. A slow-but-alive peer must
-        // keep the backpressure waiting, never fall back to timer pacing (which would
-        // queue batches faster than the peer can absorb).
+        // keep the backpressure waiting, or batches would queue faster than it can
+        // absorb them.
         AdvanceClockMs(60_000);
-        Assert.That(session.TrySendNextBatch(clockMilliseconds / 1000.0), Is.True);
-        Assert.That(session.IsAckFlowBroken, Is.False);
+        Assert.That(session.TrySendNextBatch(), Is.True);
         Assert.That(session.SentChunkCount, Is.EqualTo(600), "must keep waiting for the slow peer's ack");
+    }
+
+    [Test]
+    public void KeepWaitingWhenTheFirstAckIsSlow()
+    {
+        Settings.MaxInFlightPackets = 3;
+
+        // Twenty pages of 100 pieces (one batch per page).
+        MapTransferSession session = NewPagedSession(FetcherOver(MakeData(2000)), pageSize: 100);
+        session.SendFirstBatch();
+        Assert.That(session.SentChunkCount, Is.EqualTo(300));
+
+        // No ack for a whole minute, e.g. on a slow connection or while the server is
+        // busy opening a large table: nothing may pile up beyond the in-flight window.
+        for (int i = 0; i < 200; i++)
+        {
+            AdvanceClockMs(300);
+            session.TrySendNextBatch();
+        }
+        Assert.That(session.SentChunkCount, Is.EqualTo(300), "only acks may release more batches");
+
+        // The late ack resumes the transfer, one batch at a time.
+        session.OnAckReceived();
+        Assert.That(session.SentChunkCount, Is.EqualTo(400));
     }
 
     [Test]

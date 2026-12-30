@@ -35,6 +35,10 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Common
         /// transfer through its acks, so it can never queue more than this many batches.
         /// </summary>
         public int MaxInFlightPackets { get; set; } = 3;
+        /// <summary>
+        /// Legacy setting, no longer used: transfers are paced by the acks of the
+        /// receiving side. Kept for config compatibility.
+        /// </summary>
         public double PacketDelay { get; set; } = 0.2;
         public bool VerboseDebug { get; set; } = false;
         public bool WaypointUpload { get; set; } = true;

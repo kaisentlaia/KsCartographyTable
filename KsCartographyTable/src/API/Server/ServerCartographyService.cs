@@ -169,8 +169,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 unfinishedUploads[fromPlayer.PlayerUID] = (packet.BlockId, packet.BlockPos);
 
                 // Stage 2: confirm to the client that the server absorbed this batch,
-                // so it can send the next one (backpressure). Older clients never set
-                // RequestAck and are never acked.
+                // so it can send the next one (backpressure).
                 if (packet.RequestAck)
                 {
                     CoreServerAPI.Network.GetChannel(CartographyTableConstants.CHANNEL_UPLOAD_TO_SERVER)
@@ -437,7 +436,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 return true; // Keep interaction alive, player still holding button
             }
 
-            session.TrySendNextBatch(secondsUsed);
+            session.TrySendNextBatch();
             return true; // Always return true while player holds button
         }
 

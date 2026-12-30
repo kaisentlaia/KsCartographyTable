@@ -259,7 +259,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
                 return true; // Keep interaction alive, player still holding button
             }
 
-            session.TrySendNextBatch(secondsUsed);
+            session.TrySendNextBatch();
             return true; // Always return true while player holds button
         }
 
