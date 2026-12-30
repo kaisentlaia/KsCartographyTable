@@ -59,7 +59,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             string mapId = GetCurrentMapId(table);
             if (mapId == null)
             {
-                // Up to version 2.0.8 the databases were named after the block id, so
+                // Up to version 2.0.4 the databases were named after the block id, so
                 // equal tables shared one. Tables with saved data start with a copy.
                 return Create(table, [.. table.OldMapNames.Select(GetPath).Where(File.Exists)], out update);
             }

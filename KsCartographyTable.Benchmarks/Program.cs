@@ -47,7 +47,7 @@ public static class Program
                     mapDB.RegisterMapPieces(chunk.Keys);
                 }
 
-                // OLD (2.0.4/2.0.5): the session loaded ALL unmapped pieces into memory
+                // OLD (2.0.4): the session loaded ALL unmapped pieces into memory
                 // before sending anything.
                 long beforeBytes = GC.GetTotalAllocatedBytes(precise: false);
                 Stopwatch stopwatch = Stopwatch.StartNew();
@@ -58,7 +58,7 @@ public static class Program
                 fullLoad.Clear();
                 GC.Collect();
 
-                // NEW (2.0.6): the session fetches one page at a time while transferring.
+                // NEW (2.0.5): the session fetches one page at a time while transferring.
                 beforeBytes = GC.GetTotalAllocatedBytes(precise: false);
                 stopwatch.Restart();
                 MapPiecePage page = mapDB.GetNewMapPiecesForPlayerPage(player, 0, MapTransferSession.DefaultPageSize);
@@ -100,7 +100,7 @@ public static class Program
                     mapDB.RegisterMapPieces(chunk.Keys);
                 }
 
-                // Drop the index (created automatically on open since 2.0.7) to
+                // Drop the index (created automatically on open since 2.0.5) to
                 // measure the pre-fix full-table scan.
                 using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}"))
                 {

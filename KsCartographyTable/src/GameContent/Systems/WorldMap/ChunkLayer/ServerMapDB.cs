@@ -30,7 +30,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 		public bool IncludeWaypoints { get; set; }
 
 		/// <summary>
-		/// Stage 2: set by the sending side of a transfer session (2.0.6+) to request an
+		/// Stage 2: set by the sending side of a transfer session (2.0.5+) to request an
 		/// ack of this batch from the receiver. Never set on final batches (they end
 		/// the session, nothing follows to pace).
 		/// </summary>

@@ -13,7 +13,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Common
         public bool ImmersiveMode { get; set; } = false;
         /// <summary>
         /// Legacy setting from 2.0.4. Kept for config compatibility, but real transfer
-        /// sessions (2.0.8+) batch by the serialized byte budget (TargetPacketBytes)
+        /// sessions (2.0.5+) batch by the serialized byte budget (TargetPacketBytes)
         /// exclusively: a piece-count limit can never make packets safe (map pieces
         /// vary hugely in serialized size) and, with byte-aware batching in place,
         /// it can only throttle transfers - low leftover values from 2.0.4-era crash
