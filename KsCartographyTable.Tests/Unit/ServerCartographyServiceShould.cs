@@ -81,6 +81,7 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         ksCartographyTableModSystem.StartServerSide(fakeCoreServerApi);
         Settings.WaypointDownload = false;
         Settings.WaypointUpload = false;
+        Settings.TargetPacketBytes = 524288;
         Lang.Load(fakeCoreServerApi.Logger, fakeCoreServerApi.Assets);
 
         SQLitePCL.Batteries.Init();
@@ -203,6 +204,63 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         Assert.That(fakeBlockEntity.Map.HasWrittenData, Is.False);
         Assert.That(fakeBlockEntity.Map.IsWriting, Is.False);
         Assert.That(CountTableSyncs(), Is.InRange(1, 2), "one sync per state change (written, writing) at most");
+    }
+
+    /// <summary>
+    /// Starts a download that is still waiting for acks: with one piece per batch, only
+    /// the first few of the ten uploaded pieces fit in the in-flight window.
+    /// </summary>
+    private MapTransferSession StartUnfinishedDownload(BlockAdvancedCartographyTable table)
+    {
+        packets.ForEach(packet =>
+        {
+            serverCartographyService.OnMapUploadRequest(fakePlayer1, new MapSyncPacket(packet.Pieces, table, fakeBlockEntity.Pos, packet.IsFinalBatch, null, false));
+        });
+        Settings.TargetPacketBytes = 1;
+        serverCartographyService.StartCartographyDownloadSession(CartographyAction.DownloadMap, fakeCoreServerApi.World, fakePlayer2, table, fakeBlockEntity.Pos, fakeBlockEntity);
+        MapTransferSession session = serverCartographyService.GetMapTransferSession(fakePlayer2, table);
+        Assert.That(session.IsComplete, Is.False);
+        return session;
+    }
+
+    [Test]
+    public void IgnoreDownloadAcksArrivingAfterTheTableMapWasDeleted()
+    {
+        MapTransferSession session = StartUnfinishedDownload(fakeTable);
+
+        serverCartographyService.CleanupMapData(fakeTable);
+
+        // An exception here makes a dedicated server disconnect the downloading player.
+        Assert.That(() => serverCartographyService.OnDownloadAckFromClient(fakePlayer2, new MapTransferAckPacket(fakeTable.Id.ToString(), 1)), Throws.Nothing);
+        Assert.That(session.IsComplete, Is.True, "the player must receive the final batch, or their download never finishes");
+    }
+
+    [Test]
+    public void LetThePlayerReleaseTheButtonAfterTheTableMapWasDeleted()
+    {
+        StartUnfinishedDownload(fakeTable);
+
+        serverCartographyService.CleanupMapData(fakeTable);
+
+        Assert.That(() => serverCartographyService.EndCartographyDownloadSession(fakePlayer2, fakeTable, fakeBlockEntity), Throws.Nothing);
+        Assert.That(serverCartographyService.HasCartographyDownloadSession(fakePlayer2, fakeTable), Is.False);
+        Assert.That(fakeBlockEntity.Map.IsWriting, Is.False);
+    }
+
+    [Test]
+    public void KeepDownloadsFromOtherMapsGoingWhenATableMapIsDeleted()
+    {
+        BlockAdvancedCartographyTable otherTable = Substitute.For<BlockAdvancedCartographyTable>();
+        int otherId = fakeTable.Id + 1;
+        otherTable.Id.Returns(otherId);
+        MapTransferSession session = StartUnfinishedDownload(otherTable);
+        int sentBeforeAck = session.SentChunkCount;
+
+        serverCartographyService.CleanupMapData(fakeTable);
+        serverCartographyService.OnDownloadAckFromClient(fakePlayer2, new MapTransferAckPacket(otherTable.Id.ToString(), 1));
+
+        Assert.That(session.IsComplete, Is.False);
+        Assert.That(session.SentChunkCount, Is.EqualTo(sentBeforeAck + 1));
     }
 
     [TearDown]

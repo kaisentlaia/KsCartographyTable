@@ -187,7 +187,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         /// batch of that session immediately, so downloads run as fast as the client
         /// can absorb them (backpressure) instead of a fixed timer pace.
         /// </summary>
-        private void OnDownloadAckFromClient(IServerPlayer fromPlayer, MapTransferAckPacket ack)
+        internal void OnDownloadAckFromClient(IServerPlayer fromPlayer, MapTransferAckPacket ack)
         {
             string sessionId = ack.BlockId + fromPlayer.PlayerUID;
             if (activeSessions.TryGetValue(sessionId, out MapTransferSession session) && !session.IsComplete)
@@ -301,6 +301,9 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
         public void CleanupMapData(Block block)
         {
+            // Must happen before closing the database, the downloads still read from it.
+            EndDownloadSessions(session => session.Block.Id == block.Id);
+
             ServerMapDB mapDB = GetBlockMapDB(block.Id.ToString());
 
             if (mapDB != null)
@@ -502,22 +505,25 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error cleaning up upload for player {player.PlayerUID}: {ex}");
             }
 
-            // Session keys are "<blockId><playerUID>", so match by suffix. (The previous
-            // exact comparison never matched and leaked sessions of disconnected players.)
-            var sessionKeysToRemove = activeSessions.Keys
-                .Where(key => key.EndsWith(player.PlayerUID))
-                .ToList();
-            
-            foreach (var key in sessionKeysToRemove)
+            EndDownloadSessions(session => session.Player.PlayerUID == player.PlayerUID);
+        }
+
+        /// <summary>
+        /// Ends the matching downloads before their players release the button. Each player
+        /// is sent the final batch, so their client can finalize what it received.
+        /// </summary>
+        private void EndDownloadSessions(System.Func<MapTransferSession, bool> matches)
+        {
+            foreach (var (key, session) in activeSessions.Where(entry => matches(entry.Value)).ToList())
             {
+                activeSessions.Remove(key);
                 try
                 {
-                    activeSessions[key]?.Dispose();
-                    activeSessions.Remove(key);
+                    session.Dispose();
                 }
                 catch (Exception ex)
                 {
-                    CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error cleaning up session for player {player.PlayerUID}: {ex}");
+                    CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error cleaning up session for player {session.Player.PlayerUID}: {ex}");
                 }
             }
         }
