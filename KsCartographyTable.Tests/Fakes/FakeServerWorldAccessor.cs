@@ -25,7 +25,7 @@ public class FakeServerWorldAccessor(string fakeSavegameIdentifier, IBlockAccess
 
     public EntityPos DefaultSpawnPosition => Substitute.For<EntityPos>();
 
-    public FrameProfilerUtil FrameProfiler => Substitute.For<FrameProfilerUtil>();
+    public FrameProfilerUtil FrameProfiler => null;
 
     public ICoreAPI Api => Substitute.For<ICoreAPI>();
 
@@ -61,7 +61,8 @@ public class FakeServerWorldAccessor(string fakeSavegameIdentifier, IBlockAccess
     /// so a throwing placeholder breaks every transfer session test).
     /// </summary>
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
-    public long ElapsedMilliseconds => clock.ElapsedMilliseconds;
+    public long SkippedMilliseconds { get; set; }
+    public long ElapsedMilliseconds => clock.ElapsedMilliseconds + SkippedMilliseconds;
 
     public EnumAppSide Side => EnumAppSide.Server;
 
@@ -189,7 +190,7 @@ public class FakeServerWorldAccessor(string fakeSavegameIdentifier, IBlockAccess
 
     public Item GetItem(AssetLocation itemCode)
     {
-        throw new NotImplementedException();
+        return new Item(1) { Code = itemCode };
     }
 
     public IBlockAccessor GetLockFreeBlockAccessor()

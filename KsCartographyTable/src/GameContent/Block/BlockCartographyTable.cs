@@ -6,6 +6,7 @@ using Kaisentlaia.KsCartographyTableMod.API.Utils;
 using Kaisentlaia.KsCartographyTableMod.API.Common;
 using Vintagestory.API.Datastructures;
 using Vintagestory.API.Config;
+using Vintagestory.API.Server;
 using System.Linq;
 using System.Collections.Generic;
 
@@ -87,17 +88,27 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             {
                 (api as ICoreClientAPI).TriggerIngameError(byPlayer as IClientPlayer, "mapfailure", Lang.Get(CartographyTableLangCodes.FAILURE_BUSY));
             }
+            else
+            {
+                // Only when two players start at almost the same time, otherwise the client
+                // already refused.
+                (api as ICoreServerAPI).SendIngameError(byPlayer as IServerPlayer, "mapfailure", Lang.Get(CartographyTableLangCodes.FAILURE_BUSY));
+            }
             return false;
         }
 
         private bool OnTimedInteractionWipeStart(IWorldAccessor world, IPlayer byPlayer, BlockSelection blockSel, BlockEntityCartographyTable beTable)
         {
+            if (beTable.IsUsedByAnother(byPlayer.PlayerUID))
+            {
+                return OnBusyError(byPlayer);
+            }
+            if (api.Side == EnumAppSide.Server && !beTable.Map.Empty)
+            {
+                KsCartographyTableModSystem.ServerCartographyService.TryStartUse(byPlayer, beTable, CartographyAction.WipeTable);
+            }
             if (api.Side == EnumAppSide.Client)
             {
-                if (beTable.IsBusy() && beTable.HasAnotherPlayerInteracting(byPlayer))
-                {
-                    return OnBusyError(byPlayer);
-                }
                 if (beTable.Map.Empty)
                 {
                     KsCartographyTableModSystem.ShowChatMessage(api, byPlayer, Lang.Get(CartographyTableLangCodes.TABLE_MAP_ALREADY_EMPTY));
@@ -113,12 +124,16 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         private bool OnTimedInteractionPonderStart(IWorldAccessor world, IPlayer byPlayer, BlockSelection blockSel, BlockEntityCartographyTable beTable)
         {
+            if (beTable.IsUsedByAnother(byPlayer.PlayerUID))
+            {
+                return OnBusyError(byPlayer);
+            }
+            if (api.Side == EnumAppSide.Server)
+            {
+                KsCartographyTableModSystem.ServerCartographyService.TryStartUse(byPlayer, beTable, CartographyAction.PonderMap);
+            }
             if (api.Side == EnumAppSide.Client)
             {
-                if (beTable.IsBusy() && beTable.HasAnotherPlayerInteracting(byPlayer))
-                {
-                    return OnBusyError(byPlayer);
-                }
                 beTable.SetPondering(true);
             }
             return true;
@@ -126,7 +141,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         private bool OnTimedInteractionUploadStart(IWorldAccessor world, IPlayer byPlayer, BlockSelection blockSel, BlockEntityCartographyTable beTable)
         {
-            if (beTable.IsBusy() && beTable.HasAnotherPlayerInteracting(byPlayer) && api.Side == EnumAppSide.Client)
+            if (beTable.IsUsedByAnother(byPlayer.PlayerUID))
             {
                 return OnBusyError(byPlayer);
             }
@@ -135,7 +150,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 
         private bool OnTimedInteractionDownloadStart(IWorldAccessor world, IPlayer byPlayer, BlockSelection blockSel, BlockEntityCartographyTable beTable)
         {
-            if (beTable.IsBusy() && beTable.HasAnotherPlayerInteracting(byPlayer) && api.Side == EnumAppSide.Client)
+            if (beTable.IsUsedByAnother(byPlayer.PlayerUID))
             {
                 return OnBusyError(byPlayer);
             }
@@ -301,6 +316,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             {
                 handler(secondsUsed, world, byPlayer, blockSel);
             }
+            if (api.Side == EnumAppSide.Server && FindBlockEntity(world, blockSel.Position) is BlockEntityCartographyTable beTable)
+            {
+                beTable.EndUse(byPlayer);
+                beTable.ClearRecentInteraction(byPlayer);
+            }
             
             base.OnBlockInteractStop(secondsUsed, world, byPlayer, blockSel);
         }
@@ -381,6 +401,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             };
 
             bool canCancel = interactionHandlers.TryGetValue(currentAction, out var handler) ? handler(secondsUsed, world, byPlayer, blockSel, beTable) : base.OnBlockInteractCancel(secondsUsed, world, byPlayer, blockSel, cancelReason);
+            if (api.Side == EnumAppSide.Server)
+            {
+                beTable.EndUse(byPlayer);
+            }
 
             KsCartographyTableModSystem.DebugLog(api, $"OnBlockInteractCancel {currentAction}, {canCancel}, {cancelReason}");
             

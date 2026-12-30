@@ -30,11 +30,13 @@ public class FakePlayer : IServerPlayer
 
     public int ClientId { get { return 12345; } }
 
-    public EntityPlayer Entity => Substitute.For<EntityPlayer>();
+    private EntityPlayer entity;
+
+    public EntityPlayer Entity => entity ??= Substitute.For<EntityPlayer>();
 
     public IWorldPlayerData WorldData => Substitute.For<IWorldPlayerData>();
 
-    public IPlayerInventoryManager InventoryManager => Substitute.For<IPlayerInventoryManager>();
+    public IPlayerInventoryManager InventoryManager { get; } = Substitute.For<IPlayerInventoryManager>();
 
     public string[] Privileges => Substitute.For<string[]>();
 

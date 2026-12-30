@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using Kaisentlaia.KsCartographyTableMod.API.Common;
 using Vintagestory.API.Client;
@@ -38,6 +37,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         private readonly Dictionary<string, (CartographyAction action, long timestamp)> recentInteractions = [];
         private const long INTERACTION_GRACE_MS = 500;
 
+        // The game sends an update every 150ms while a player holds the button. This only
+        // has to free the tables of players who stopped without the server being told.
+        private const long USER_TIMEOUT_MS = 5000;
+        private long userActiveAtMs;
+
         public override void Initialize(ICoreAPI api)
         {
             base.Initialize(api);
@@ -46,6 +50,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             if (Side == EnumAppSide.Server)
             {
                 CoreServerAPI = Api as ICoreServerAPI;
+                RegisterGameTickListener(ReleaseInactiveUser, 1000);
             }
             if (Side == EnumAppSide.Client)
             {
@@ -125,6 +130,15 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             bool wasPondering = Map.IsPondering;
             
             Map.Deserialize(tree);
+            if (worldForResolving.Side == EnumAppSide.Server)
+            {
+                // Loaded with the world or placed from an item: nobody is using it yet.
+                // Set directly, the Api is not available before Initialize.
+                Map.UserUid = null;
+                Map.IsWiping = false;
+                Map.IsWriting = false;
+                Map.IsPondering = false;
+            }
 
             if (Side == EnumAppSide.Client)
             {
@@ -360,21 +374,91 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         internal bool IsBusy()
         {
             EnsureMap();
-            return Map.IsWiping || Map.IsPondering || Map.IsWriting;
+            return Map.UserUid != null || Map.IsWiping || Map.IsPondering || Map.IsWriting;
         }
 
-        internal string GetWritingAnimation()
+        internal bool IsUsedByAnother(string playerUid)
         {
             EnsureMap();
-            return Map.IsWriting ? "mapwrite" : null;
+            return Map.UserUid != null && Map.UserUid != playerUid;
+        }
+
+        /// <summary>
+        /// Reserves the table for a player, until EndUse. Server only, the clients are told
+        /// through the block entity. Returns false if another player is using it.
+        /// </summary>
+        internal bool TryStartUse(IPlayer player, CartographyAction action)
+        {
+            if (IsUsedByAnother(player.PlayerUID))
+            {
+                return false;
+            }
+            userActiveAtMs = Api.World.ElapsedMilliseconds;
+            bool wasUser = Map.UserUid != null;
+            Map.UserUid = player.PlayerUID;
+            switch (action)
+            {
+                case CartographyAction.WipeTable:
+                    SetWiping(true, markDirty: false);
+                    break;
+                case CartographyAction.PonderMap:
+                    SetPondering(true, markDirty: false);
+                    break;
+                default:
+                    SetWriting(true, markDirty: false);
+                    break;
+            }
+            if (!wasUser)
+            {
+                MarkDirty();
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Frees the table when a player stops using it. Does nothing while another player
+        /// is using it, so nobody can interrupt them.
+        /// </summary>
+        internal void EndUse(IPlayer player, bool markDirty = true)
+        {
+            if (!IsBusy() || IsUsedByAnother(player.PlayerUID))
+            {
+                return;
+            }
+            ClearUse();
+            if (Side == EnumAppSide.Server && markDirty)
+            {
+                MarkDirty();
+            }
+        }
+
+        private void ClearUse()
+        {
+            Map.UserUid = null;
+            SetWiping(false, markDirty: false);
+            SetWriting(false, markDirty: false);
+            SetPondering(false, markDirty: false);
+        }
+
+        internal void ReleaseInactiveUser(float dt)
+        {
+            if (Map?.UserUid != null && Api.World.ElapsedMilliseconds - userActiveAtMs > USER_TIMEOUT_MS)
+            {
+                KsCartographyTableModSystem.DebugLog(Api, $"Freeing the table at {Pos}, {Map.UserUid} is no longer using it");
+                ClearUse();
+                MarkDirty();
+            }
+        }
+
+        internal string GetWritingAnimation(string playerUid)
+        {
+            EnsureMap();
+            return Map.IsWriting && !IsUsedByAnother(playerUid) ? "mapwrite" : null;
         }
 
         internal void SetIdle(IPlayer byPlayer, BlockCartographyTable blockCartographyTable)
         {
-            EnsureMap();
-            SetWiping(false);
-            SetWriting(false);
-            SetPondering(false);
+            EndUse(byPlayer);
             if (Side == EnumAppSide.Client && KsCartographyTableModSystem.ClientCartographyService.HasCartographyUploadSession(byPlayer, Pos))
             {
                 KsCartographyTableModSystem.ClientCartographyService.EndCartographyUploadSession(byPlayer, blockCartographyTable, this);
@@ -392,6 +476,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 KsCartographyTableModSystem.DebugLog(Api, $"Registering interaction {action} for {player.PlayerUID}");
             }
             recentInteractions[player.PlayerUID] = (action, Api.World.ElapsedMilliseconds);
+            if (Map?.UserUid == player.PlayerUID)
+            {
+                userActiveAtMs = Api.World.ElapsedMilliseconds;
+            }
         }
 
         public CartographyAction? GetRecentInteraction(IPlayer player)
@@ -413,15 +501,6 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 KsCartographyTableModSystem.DebugLog(Api, $"No interaction for {player.PlayerUID}");
             }
             return null;
-        }
-
-        public bool HasAnotherPlayerInteracting(IPlayer player)
-        {
-            if (recentInteractions.Keys.Any(uid => uid != player.PlayerUID))
-            {
-                KsCartographyTableModSystem.DebugLog(Api, $"Another player is interacting, {recentInteractions.Keys}");
-            }
-            return recentInteractions.Keys.Any(uid => uid != player.PlayerUID);
         }
 
         public void ClearRecentInteraction(IPlayer player)

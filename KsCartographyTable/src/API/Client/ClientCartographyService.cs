@@ -168,7 +168,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
             {
                 KsCartographyTableModSystem.ShowChatMessage(CoreClientAPI, currentPlayer, CartographyTableLangCodes.PLAYER_WAYPOINTS_UP_TO_DATE);
             }
-            blockEntity.SetWriting(false);
+            blockEntity.EndUse(currentPlayer);
             blockEntity.SetPlayerSyncToNow(currentPlayer);
             if (!mapUpdated && !waypointsUpdated)
             {
@@ -270,7 +270,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
                 session.Dispose();
                 activeSessions.Remove(sessionId);
             }
-            blockEntity.SetWriting(false);
+            blockEntity.EndUse(byPlayer);
             blockEntity.ClearRecentInteraction(byPlayer);
         }
 

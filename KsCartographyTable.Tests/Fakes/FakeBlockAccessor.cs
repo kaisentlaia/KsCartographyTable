@@ -59,12 +59,11 @@ public class FakeBlockAccessor(BlockEntity fakeBlockEntity) : IBlockAccessor
 
     public void ExchangeBlock(int blockId, BlockPos pos)
     {
-        throw new NotImplementedException();
     }
 
     public Block GetBlock(BlockPos pos)
     {
-        throw new NotImplementedException();
+        return GetBlockEntity(pos).Block;
     }
 
     public Block GetBlock(BlockPos pos, int layer)
@@ -304,7 +303,6 @@ public class FakeBlockAccessor(BlockEntity fakeBlockEntity) : IBlockAccessor
 
     public void MarkBlockEntityDirty(BlockPos pos)
     {
-        throw new NotImplementedException();
     }
 
     public void MarkBlockModified(BlockPos pos)

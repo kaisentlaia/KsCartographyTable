@@ -66,6 +66,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             get { return palantirWaypoints; }
             set { palantirWaypoints = value; }
         }
+        /// <summary>
+        /// Uid of the player using the table, null when it is free. Set by the server.
+        /// </summary>
+        public string UserUid { get; set; }
+
         ICoreAPI api;
 
         public CartographyMap(ICoreAPI api)
@@ -78,6 +83,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             if (MapId != null)
             {
                 tree.SetString("MapId", MapId);
+            }
+            if (UserUid != null)
+            {
+                tree.SetString("UserUid", UserUid);
             }
             try
             {
@@ -158,6 +167,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             // It becomes a file name, and creative players can send items with any data.
             string mapId = tree.GetString("MapId");
             MapId = Guid.TryParseExact(mapId, "N", out _) ? mapId : null;
+            UserUid = tree.GetString("UserUid");
 
             try
             {

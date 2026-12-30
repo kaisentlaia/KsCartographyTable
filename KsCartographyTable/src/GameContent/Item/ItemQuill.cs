@@ -22,7 +22,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             if (selectedBlock != null && (plr.Controls.HandUse != EnumHandInteract.None || plr.Controls.RightMouseDown))
             {
                 BlockEntityCartographyTable blockEntity = selectedBlock.GetBlockEntity<BlockEntityCartographyTable>(plr?.BlockSelection);
-                return blockEntity?.GetWritingAnimation();
+                return blockEntity?.GetWritingAnimation(plr.PlayerUID);
             }
             return null;
         }

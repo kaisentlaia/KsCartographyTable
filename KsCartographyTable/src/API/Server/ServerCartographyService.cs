@@ -56,6 +56,9 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         // Tables with an upload whose final batch has not arrived yet, by player uid.
         private readonly Dictionary<string, BlockPos> unfinishedUploads = [];
 
+        // The last table each player started using, by player uid.
+        private readonly Dictionary<string, BlockPos> lastUsedTables = [];
+
 		readonly Dictionary<string, ServerMapDB> tableDBConnections = new Dictionary<string, ServerMapDB>();
         
         /// <summary>
@@ -282,7 +285,9 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error while initializing server mapDB!");
                 return;
             }
-            blockEntity.SetWriting(true);
+            // A player who started at almost the same time as another may already have sent
+            // some pieces: they are valid, so keep them without reserving the table.
+            TryStartUse(fromPlayer, blockEntity, CartographyAction.UploadMap);
             if (blockEntity.IsAdvanced)
             {
                 tableMapManager.UpdateMap(fromPlayer, packet, mapDB);
@@ -359,7 +364,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             {
                 KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting written to false and writing to false");
                 blockEntity.SetWritten(false, markDirty: false);
-                blockEntity.SetWriting(false, markDirty: false);
+                blockEntity.EndUse(fromPlayer, markDirty: false);
                 blockEntity.MarkDirty();
                 stopwatch?.Stop();
                 KsCartographyTableModSystem.DebugLog(CoreServerAPI, $"[KCT Perf] Finalized upload: knownPieces={(mapDB?.KnownMapPieceCount ?? 0)} markDirtyCalls=1 durationMs={(stopwatch?.Elapsed.TotalMilliseconds ?? 0):F1}");
@@ -390,7 +395,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 }
             }
             KsCartographyTableModSystem.DebugLog(CoreServerAPI, "Setting writing to false");
-            blockEntity.SetWriting(false, markDirty: false);
+            blockEntity.EndUse(fromPlayer, markDirty: false);
             blockEntity.UpdateMapWaypointCount(mapDB.GetSharedWaypointsCount(), markDirty: false);
             blockEntity.SetPalantirWaypointPositions(mapDB.GetPalantirWaypointPositions(), markDirty: false);
             blockEntity.MarkDirty();
@@ -419,7 +424,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 			}
             blockEntity.UpdateMapWaypointCount(0);
             blockEntity.UpdateMapExploredAreasIds([]);
-            blockEntity.SetWiping(false);
+            blockEntity.EndUse(byPlayer);
 		}
 
         /// <summary>
@@ -541,7 +546,10 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             {
                 return false;
             }
-            blockEntity.SetWriting(true);
+            if (!TryStartUse(forPlayer, blockEntity, CartographyAction.DownloadMap))
+            {
+                return false;
+            }
             KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, forPlayer, CartographyTableLangCodes.SESSION_STARTED);
 
             // Stage 2: fetch the pieces to download in pages from the database while
@@ -581,11 +589,15 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
             if (session.IsComplete)
             {
-                blockEntity.SetWritten(session.HasSentData());
-                blockEntity.SetWriting(false);
+                if (!blockEntity.IsUsedByAnother(byPlayer.PlayerUID))
+                {
+                    blockEntity.SetWritten(session.HasSentData());
+                    blockEntity.EndUse(byPlayer);
+                }
                 return true; // Keep interaction alive, player still holding button
             }
 
+            TryStartUse(byPlayer, blockEntity, CartographyAction.DownloadMap);
             session.TrySendNextBatch();
             return true; // Always return true while player holds button
         }
@@ -599,7 +611,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 session.Dispose();
                 activeSessions.Remove(GetMapTransferSessionId(byPlayer, blockEntity.Pos));
             }
-            blockEntity.SetWriting(false);
+            blockEntity.EndUse(byPlayer);
             blockEntity.ClearRecentInteraction(byPlayer);
         }
 
@@ -637,8 +649,21 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             {
                 blockEntity.UpdateMapExploredAreasIds(mapDB.GetKnownMapPieceIds(), markDirty: false);
             }
-            blockEntity.SetWriting(false, markDirty: false);
+            blockEntity.EndUse(player, markDirty: false);
             blockEntity.MarkDirty();
+        }
+
+        /// <summary>
+        /// Reserves a table for a player, unless another one is using it.
+        /// </summary>
+        internal bool TryStartUse(IPlayer player, BlockEntityCartographyTable blockEntity, CartographyAction action)
+        {
+            if (!blockEntity.TryStartUse(player, action))
+            {
+                return false;
+            }
+            lastUsedTables[player.PlayerUID] = blockEntity.Pos;
+            return true;
         }
 
         internal void CleanupPlayerSessions(IServerPlayer player)
@@ -653,6 +678,12 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             }
 
             EndDownloadSessions(session => session.Player.PlayerUID == player.PlayerUID);
+
+            if (lastUsedTables.Remove(player.PlayerUID, out BlockPos blockPos)
+                && CoreServerAPI.World.BlockAccessor.GetBlockEntity(blockPos) is BlockEntityCartographyTable blockEntity)
+            {
+                blockEntity.EndUse(player);
+            }
         }
 
         /// <summary>
