@@ -142,7 +142,6 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             if (Side == EnumAppSide.Client)
             {
                 UpdateFxState(wasWiping, wasPondering, wasWriting);
-                CoreClientAPI.World.Config.SetBool("allowMap", !Map.IsWriting);
             }
         }
         
@@ -301,7 +300,6 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                         break;
                     case EnumAppSide.Client:
                         UpdateFxState(wasWiping, wasPondering, wasWriting);
-                        CoreClientAPI.World.Config.SetBool("allowMap", !writing);
                         break;
                 }
             }

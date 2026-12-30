@@ -175,6 +175,45 @@ public class TableInUseShould
         clientApi.Received().TriggerIngameError(Arg.Any<object>(), "mapfailure", Arg.Any<string>());
     }
 
+    // allowMap is the world's own setting: it turns the map window on or off.
+    [TestCase(true)]
+    [TestCase(false)]
+    public void LeaveTheMapWindowAsTheWorldAllowsIt(bool allowMap)
+    {
+        ICoreClientAPI clientApi = Substitute.For<ICoreClientAPI>();
+        clientApi.Side.Returns(EnumAppSide.Client);
+        TreeAttribute worldConfig = new();
+        worldConfig.SetBool("allowMap", allowMap);
+        clientApi.World.Config.Returns(worldConfig);
+        BlockEntityCartographyTable clientTable = new() { Pos = table.Pos, Block = block };
+        clientTable.Initialize(clientApi);
+        void ReceiveUpdate()
+        {
+            TreeAttribute sentToClients = new();
+            table.ToTreeAttributes(sentToClients);
+            clientTable.FromTreeAttributes(sentToClients, clientApi.World);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Start(firstPlayer, CartographyAction.DownloadMap);
+            ReceiveUpdate();
+            Assert.That(clientTable.Map.IsWriting, Is.True);
+            Assert.That(worldConfig.GetBool("allowMap"), Is.EqualTo(allowMap), "while a nearby player uses the table");
+
+            block.OnBlockInteractStop(1, serverApi.World, firstPlayer, Prepare(firstPlayer, CartographyAction.DownloadMap));
+            ReceiveUpdate();
+            Assert.That(clientTable.Map.IsWriting, Is.False);
+            Assert.That(worldConfig.GetBool("allowMap"), Is.EqualTo(allowMap), "after a nearby player used the table");
+
+            clientTable.SetWriting(true);
+            Assert.That(worldConfig.GetBool("allowMap"), Is.EqualTo(allowMap), "while using the table");
+
+            clientTable.SetWriting(false);
+            Assert.That(worldConfig.GetBool("allowMap"), Is.EqualTo(allowMap), "after using the table");
+        });
+    }
+
     [Test]
     public void KeepWritingForTheFirstPlayerWhenAnotherUploadEnds()
     {
