@@ -294,4 +294,24 @@ public class ServerMapDBShould
             Assert.That(stopwatch.Elapsed.TotalMilliseconds, Is.LessThan(2000));
         }
     }
+
+    [Test]
+    public void CountOnlyTheWaypointsReallyCreated()
+    {
+        using ServerMapDB mapDB = OpenNewMapDB();
+        CartographyWaypoint deleted = new(new Waypoint
+        {
+            Guid = "deleted", OwningPlayerUid = player.PlayerUID, Title = "mine", Icon = "star", Position = new Vec3d(1, 2, 3)
+        });
+        CartographyWaypoint added = new(new Waypoint
+        {
+            Guid = "added", OwningPlayerUid = player.PlayerUID, Title = "home", Icon = "star", Position = new Vec3d(4, 5, 6)
+        });
+        Assert.That(mapDB.CreateWaypoints([deleted]), Is.EqualTo(1));
+        mapDB.DeleteWaypoints([deleted]);
+
+        // The deleted one is still on the player's map, so it is uploaded again
+        Assert.That(mapDB.CreateWaypoints([deleted, added]), Is.EqualTo(1));
+        Assert.That(mapDB.GetPlayerSharedWaypoints(player).Select(w => w.Guid), Is.EqualTo(new[] { "added" }));
+    }
 }

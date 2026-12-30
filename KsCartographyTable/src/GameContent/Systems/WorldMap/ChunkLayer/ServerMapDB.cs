@@ -492,8 +492,13 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			return new MapPiecePage(pieces, lastChunkId, hasMore: rows == limit);
 		}
 
-		public void CreateWaypoints(List<CartographyWaypoint> waypoints)
+		/// <summary>
+		/// Returns how many waypoints were really stored: the ones already in the table are
+		/// ignored, including those marked as deleted, which are still on some players' maps.
+		/// </summary>
+		public int CreateWaypoints(List<CartographyWaypoint> waypoints)
 		{
+			int created = 0;
             using SqliteTransaction sqliteTransaction = sqliteConn.BeginTransaction();
             createWaypointsCmd.Transaction = sqliteTransaction;
             foreach (CartographyWaypoint waypoint in waypoints)
@@ -508,10 +513,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 createWaypointsCmd.Parameters["@color"].Value = waypoint.Color;
                 createWaypointsCmd.Parameters["@pinned"].Value = waypoint.Pinned;
                 createWaypointsCmd.Parameters["@lastUpdated"].Value = ((DateTimeOffset)waypoint.LastUpdated.ToUniversalTime()).ToUnixTimeMilliseconds();
-                createWaypointsCmd.ExecuteNonQuery();
+                created += createWaypointsCmd.ExecuteNonQuery();
             }
 
             sqliteTransaction.Commit();
+            return created;
         }
 
 		public void UpdateWaypoints(List<CartographyWaypoint> waypoints)

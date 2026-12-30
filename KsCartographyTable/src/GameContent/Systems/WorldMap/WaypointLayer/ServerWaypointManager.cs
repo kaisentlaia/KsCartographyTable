@@ -321,7 +321,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                         waypointsToCreate.Add(waypoint);
                     }
                 });
-                mapDB.CreateWaypoints(waypointsToCreate);
+                int createdCount = mapDB.CreateWaypoints(waypointsToCreate);
                 mapDB.CreateWaypoints(existingWaypointsToTrack);
 
                 List<CartographyWaypoint> rejectedWaypoints = [.. waypointsToUpdate.Where(w => w.LastUpdated > playerLastDownload)];
@@ -343,7 +343,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 List<CartographyWaypoint> deletedWaypoints = mapDB.GetWaypointsToDelete(GetDeletedWaypointsIds(fromPlayer));                
                 mapDB.DeleteWaypoints(deletedWaypoints);
 
-                return new WaypointSyncResult(waypointsToCreate.Count, updatedWaypoints.Count, rejectedWaypoints.Count, deletedWaypoints.Count);
+                return new WaypointSyncResult(createdCount, updatedWaypoints.Count, rejectedWaypoints.Count, deletedWaypoints.Count);
             }
             return new WaypointSyncResult(0, 0, 0, 0);
         }
