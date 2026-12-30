@@ -53,6 +53,9 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
         private readonly Dictionary<string, int> uploadedChunks = [];
 
+        // Uploads whose final batch has not arrived yet, by player uid.
+        private readonly Dictionary<string, (string BlockId, BlockPos BlockPos)> unfinishedUploads = [];
+
 		readonly Dictionary<string, ServerMapDB> tableDBConnections = new Dictionary<string, ServerMapDB>();
         
         private ServerMapDB GetBlockMapDB(string blockId) {
@@ -163,6 +166,8 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
             if (!packet.IsFinalBatch)
             {
+                unfinishedUploads[fromPlayer.PlayerUID] = (packet.BlockId, packet.BlockPos);
+
                 // Stage 2: confirm to the client that the server absorbed this batch,
                 // so it can send the next one (backpressure). Older clients never set
                 // RequestAck and are never acked.
@@ -174,6 +179,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                 return;
             }
 
+            unfinishedUploads.Remove(fromPlayer.PlayerUID);
             FinalizeUpload(packet, blockEntity, fromPlayer, mapDB);
 		}
 
@@ -458,8 +464,45 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             return activeSessions.Get(GetMapTransferSessionId(byPlayer, block));
         }
 
+        /// <summary>
+        /// Brings the table up to date when a player disconnects before sending the final
+        /// batch of an upload: the pieces received so far are already in the database, so
+        /// the table must list them or the next upload would send them all again.
+        /// Waypoints and the player's last sync are left alone, the upload did not finish.
+        /// </summary>
+        private void CleanupUnfinishedUpload(IServerPlayer player)
+        {
+            uploadedChunks.Remove(player.PlayerUID);
+            if (!unfinishedUploads.Remove(player.PlayerUID, out var upload))
+            {
+                return;
+            }
+
+            if (CoreServerAPI.World.BlockAccessor.GetBlockEntity(upload.BlockPos) is not BlockEntityCartographyTable blockEntity)
+            {
+                return;
+            }
+
+            ServerMapDB mapDB = blockEntity.IsAdvanced ? GetBlockMapDB(upload.BlockId) : null;
+            if (mapDB != null)
+            {
+                blockEntity.UpdateMapExploredAreasIds(mapDB.GetKnownMapPieceIds(), markDirty: false);
+            }
+            blockEntity.SetWriting(false, markDirty: false);
+            blockEntity.MarkDirty();
+        }
+
         internal void CleanupPlayerSessions(IServerPlayer player)
         {
+            try
+            {
+                CleanupUnfinishedUpload(player);
+            }
+            catch (Exception ex)
+            {
+                CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error cleaning up upload for player {player.PlayerUID}: {ex}");
+            }
+
             // Session keys are "<blockId><playerUID>", so match by suffix. (The previous
             // exact comparison never matched and leaked sessions of disconnected players.)
             var sessionKeysToRemove = activeSessions.Keys

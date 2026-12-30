@@ -120,6 +120,36 @@ public class ServerCartographyServiceShould(string savegameIdentifier)
         serverCartographyService.EndCartographyDownloadSession(fakePlayer2, fakeTable, fakeBlockEntity);
     }
 
+    [Test]
+    public void ListUploadedPiecesOnTheTableWhenThePlayerDisconnectsMidUpload()
+    {
+        List<MapSyncPacket> packetsBeforeDisconnection = [.. packets.Where(packet => !packet.IsFinalBatch)];
+        List<ulong> uploadedIds = [.. packetsBeforeDisconnection.SelectMany(packet => packet.Pieces.Keys).Select(position => position.ToChunkIndex()).Distinct()];
+
+        packetsBeforeDisconnection.ForEach(packet =>
+        {
+            serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
+        });
+        serverCartographyService.CleanupPlayerSessions(fakePlayer1);
+
+        Assert.That(uploadedIds, Is.Not.Empty);
+        Assert.That(fakeBlockEntity.Map.ExploredAreasIds, Is.EquivalentTo(uploadedIds));
+    }
+
+    [Test]
+    public void StopWritingWhenThePlayerDisconnectsMidUpload()
+    {
+        packets.Where(packet => !packet.IsFinalBatch).ToList().ForEach(packet =>
+        {
+            serverCartographyService.OnMapUploadRequest(fakePlayer1, packet);
+        });
+        Assert.That(fakeBlockEntity.Map.IsWriting, Is.True);
+
+        serverCartographyService.CleanupPlayerSessions(fakePlayer1);
+
+        Assert.That(fakeBlockEntity.Map.IsWriting, Is.False);
+    }
+
     [TearDown]
     public void CleanUp()
     {
