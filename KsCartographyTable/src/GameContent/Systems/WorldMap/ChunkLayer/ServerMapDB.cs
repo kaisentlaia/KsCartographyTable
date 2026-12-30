@@ -117,14 +117,13 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 			}
 			else
 			{
-				// Client side: PlayerMapDbReader opens the player's own (game-owned)
+				// Client side: PlayerMapManager opens the player's own (game-owned)
 				// map database. The same covering index makes the upload session-start
 				// id scan fast (the game's own map writes maintain it transparently).
-				// That connection is read-only, so the index is created through a separate
-				// short-lived writable one. Best effort: if the database is locked or
-				// write protected, keep the slow scan instead of failing. The timeout
-				// only limits the wait for a lock (this is the client main thread), not
-				// the one-time index build.
+				// It is created through a separate short-lived connection. Best effort: if
+				// the database is locked or write protected, keep the slow scan instead of
+				// failing. The timeout only limits the wait for a lock, not the one-time
+				// index build.
 				try
 				{
 					SqliteConnectionStringBuilder connectionString = new()

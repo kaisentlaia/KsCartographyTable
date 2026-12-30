@@ -210,6 +210,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 {
                     KsCartographyTableModSystem.ClientCartographyService.StartCartographyUploadSession(action, world, byPlayer, blockSel.Position, Block, this);
                 }
+                if (Side == EnumAppSide.Server)
+                {
+                    // The first pieces only arrive after the client has read its map.
+                    KsCartographyTableModSystem.ServerCartographyService.TryStartUse(byPlayer, this, action);
+                }
                 return true;
             }
             if (action == CartographyAction.DownloadMap)

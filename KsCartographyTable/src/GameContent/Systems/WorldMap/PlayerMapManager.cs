@@ -3,67 +3,43 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Kaisentlaia.KsCartographyTableMod.API.Common;
+using Microsoft.Data.Sqlite;
 using Vintagestory.API.Client;
-using Vintagestory.API.Config;
 using Vintagestory.API.MathTools;
 using Vintagestory.GameContent;
 
 namespace Kaisentlaia.KsCartographyTableMod.GameContent
 {
-	public class PlayerMapManager : IDisposable
+    /// <summary>
+    /// The player's own map database. Belongs to the worker thread: nothing here may be used
+    /// by the main thread. It has its own connection, because the game keeps another one open
+    /// and uses it from a thread of its own.
+    /// </summary>
+	internal sealed class PlayerMapManager(ICoreClientAPI api, string mapPath) : IDisposable
 	{
-        WorldMapManager WorldMapManager;
-		public ICoreClientAPI CoreClientAPI;
-        ChunkMapLayer chunkMapLayer;
-        public ChunkMapLayer ChunkMapLayer
-        {
-            get {
-                if (chunkMapLayer == null)
-                {
-                    WorldMapManager = CoreClientAPI.ModLoader.GetModSystem<WorldMapManager>();
-                    if (WorldMapManager != null)
-                    {
-                        chunkMapLayer = WorldMapManager.MapLayers.FirstOrDefault((MapLayer ml) => ml is ChunkMapLayer) as ChunkMapLayer;                    
-                    }
-                }
-
-                return chunkMapLayer;
-            }
-        }
-		MapDB playerMapDb;
-		public MapDB PlayerMapDb
+		private PlayerMapDB playerMapDb;
+		private PlayerMapDB PlayerMapDb
 		{
 			get
 			{
 				if (playerMapDb == null)
 				{
-                    var mapDbField = typeof(ChunkMapLayer).GetField("mapdb", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                    playerMapDb = mapDbField?.GetValue(ChunkMapLayer) as MapDB;
+					PlayerMapDB mapDB = new(api);
+					try
+					{
+						mapDB.Open(mapPath);
+					}
+					catch
+					{
+						mapDB.Dispose();
+						throw;
+					}
+					playerMapDb = mapDB;
 				}
 
 				return playerMapDb;
 			}
 		}
-		ServerMapDB playerMapDbReader;
-		public ServerMapDB PlayerMapDbReader
-		{
-			get
-			{
-				if (playerMapDbReader == null)
-				{
-					string mapPath = Path.Combine(GamePaths.DataPath, "Maps", CoreClientAPI.World.SavegameIdentifier + ".db");
-					playerMapDbReader = new ServerMapDB(CoreClientAPI);
-					string error = null;
-					playerMapDbReader.OpenOrCreate(mapPath, ref error, false, true, false);
-				}
-
-				return playerMapDbReader;
-			}
-		}
-		public PlayerMapManager(ICoreClientAPI api) {
-			CoreClientAPI = api;
-            WorldMapManager = CoreClientAPI.ModLoader.GetModSystem<WorldMapManager>();
-        }
 
         /// <summary>
         /// Stage 2: returns the sorted positions of the player's own map pieces that
@@ -71,27 +47,11 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
         /// memory. The pieces are fetched in pages while the upload session runs (see
         /// GetPageFromSortedPositions).
         /// </summary>
-        public List<FastVec2i> GetMissingMapPiecePositions(BlockEntityCartographyTable blockEntity)
+        public List<FastVec2i> GetMissingMapPiecePositions(List<ulong> tableMapPieceIds)
         {
-            if (!blockEntity.IsAdvanced)
-            {
-                return [];
-            }
-
-            List<FastVec2i> playerMapPiecesIds = PlayerMapDbReader.GetAllMapPiecesIds();
-            HashSet<ulong> tableMapPiecesIds = [.. blockEntity.Map.ExploredAreasIds];
-
-            List<FastVec2i> missingPositions;
-            if (tableMapPiecesIds.Count == 0)
-            {
-                missingPositions = [.. playerMapPiecesIds];
-                KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"no pieces ids on map, uploading all player's map pieces {missingPositions.Count}");
-            }
-            else
-            {
-                missingPositions = [.. playerMapPiecesIds.Where(id => !tableMapPiecesIds.Contains(id.ToChunkIndex()))];
-                KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"uploading filtered player's map pieces not present on map {missingPositions.Count}");
-            }
+            HashSet<ulong> knownPieceIds = [.. tableMapPieceIds];
+            List<FastVec2i> missingPositions = [.. PlayerMapDb.GetAllMapPiecesIds().Where(id => !knownPieceIds.Contains(id.ToChunkIndex()))];
+            KsCartographyTableModSystem.DebugLog(api, $"uploading {missingPositions.Count} player's map pieces not present on a map with {knownPieceIds.Count}");
 
             // Sort by chunk index so the page fetcher can keyset-page through the list.
             missingPositions.Sort(ComparePositions);
@@ -114,7 +74,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
 
             List<FastVec2i> slice = sortedPositions.GetRange(start, count);
-            Dictionary<FastVec2i, MapPieceDB> pieces = PlayerMapDbReader.GetMapPiecesFromPositions(slice);
+            Dictionary<FastVec2i, MapPieceDB> pieces = PlayerMapDb.GetMapPiecesFromPositions(slice);
             return new MapPiecePage(pieces, slice[^1].ToChunkIndex(), start + count < sortedPositions.Count);
         }
 
@@ -142,18 +102,44 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             return low;
         }
 
-        internal void UpdateMap(MapSyncPacket packet)
+        internal void SaveMapPieces(Dictionary<FastVec2i, MapPieceDB> pieces)
         {
-            PlayerMapDb.SetMapPieces(packet.Pieces);
+            if (pieces.Count > 0)
+            {
+                PlayerMapDb.SetMapPieces(pieces);
+            }
         }
 
         public void Dispose()
         {
-            KsCartographyTableModSystem.DebugLog(CoreClientAPI, $"disposing playerMapDbReader {playerMapDbReader}");
-            playerMapDbReader?.Dispose();
-            playerMapDbReader = null;
+            KsCartographyTableModSystem.DebugLog(api, $"disposing playerMapDb {playerMapDb}");
             playerMapDb?.Dispose();
             playerMapDb = null;
+        }
+
+        private sealed class PlayerMapDB(ICoreClientAPI api) : ServerMapDB(api)
+        {
+            /// <summary>
+            /// OpenOrCreate can't open a map for writing while the game has it open too,
+            /// although SQLite itself lets several connections share it.
+            /// </summary>
+            internal void Open(string path)
+            {
+                databaseFileName = path;
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                sqliteConn = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = path,
+                    Mode = SqliteOpenMode.ReadWriteCreate,
+                    Pooling = false
+                }.ToString());
+                sqliteConn.Open();
+                using SqliteCommand command = sqliteConn.CreateCommand();
+                command.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=Normal;";
+                command.ExecuteNonQuery();
+                CreateTablesIfNotExists(sqliteConn);
+                OnOpened();
+            }
         }
     }
 }

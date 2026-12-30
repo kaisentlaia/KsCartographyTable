@@ -123,7 +123,7 @@ public class TableInUseShould
         BlockSelection blockSel = Prepare(player, action);
         if (action == CartographyAction.UploadMap && !table.IsBusy())
         {
-            // The client sends the first pieces before telling that the player started.
+            // The first pieces may also arrive before the server knows that the player started.
             UploadBatch(player, 1, isFinal: false);
         }
         return block.OnBlockInteractStart(serverApi.World, player, blockSel);
@@ -142,6 +142,15 @@ public class TableInUseShould
         Assert.That(Start(firstPlayer, first), Is.True);
 
         Assert.That(Start(secondPlayer, second), Is.False);
+    }
+
+    // The client reads its map before sending the first pieces, which can take a while.
+    [Test]
+    public void RefuseASecondPlayerBeforeTheFirstPiecesArrive()
+    {
+        block.OnBlockInteractStart(serverApi.World, firstPlayer, Prepare(firstPlayer, CartographyAction.UploadMap));
+
+        Assert.That(Start(secondPlayer, CartographyAction.DownloadMap), Is.False);
     }
 
     [Test]

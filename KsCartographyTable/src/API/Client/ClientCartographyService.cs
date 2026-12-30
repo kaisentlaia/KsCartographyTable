@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Kaisentlaia.KsCartographyTableMod.API.Common;
 using Kaisentlaia.KsCartographyTableMod.API.Server;
@@ -7,6 +8,7 @@ using Kaisentlaia.KsCartographyTableMod.GameContent;
 using ProtoBuf;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
+using Vintagestory.API.Config;
 using Vintagestory.API.MathTools;
 using Vintagestory.API.Util;
 using Vintagestory.GameContent;
@@ -57,7 +59,14 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
         ICoreClientAPI CoreClientAPI;
         WorldMapManager WorldMapManager;
         private Dictionary<string, MapTransferSession> activeSessions = [];
-		private readonly PlayerMapManager playerMapManager;
+
+        // How long leaving the world waits for the downloaded pieces to be saved.
+        private const int STOP_TIMEOUT_MS = 30000;
+
+        // Started when first needed, and only used by the main thread.
+        private BackgroundMapWorker<PlayerMapManager> mapWorker;
+        private BackgroundMapWorker<PlayerMapManager> MapWorker => mapWorker ??= StartMapWorker();
+
         ChunkMapLayer chunkMapLayer;
         private Dictionary<string, int> downloadedChunks = [];
         public ChunkMapLayer ChunkMapLayer
@@ -81,9 +90,17 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
         {
             CoreClientAPI = api;
 
-            playerMapManager = new PlayerMapManager(CoreClientAPI);
-
             RegisterChannels();
+        }
+
+        private BackgroundMapWorker<PlayerMapManager> StartMapWorker()
+        {
+            string mapPath = Path.Combine(GamePaths.DataPath, "Maps", CoreClientAPI.World.SavegameIdentifier + ".db");
+            return new BackgroundMapWorker<PlayerMapManager>(
+                CoreClientAPI.Logger,
+                () => new PlayerMapManager(CoreClientAPI, mapPath),
+                callback => CoreClientAPI.Event.EnqueueMainThreadTask(callback, CartographyTableConstants.MOD_ID),
+                STOP_TIMEOUT_MS);
         }
 
         public void RegisterChannels()
@@ -118,14 +135,32 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
         public void OnMapDownloadRequest(MapSyncPacket packet)
         {
             IClientPlayer currentPlayer = CoreClientAPI.World.Player;
-            var stopwatch = Settings.VerboseDebug ? System.Diagnostics.Stopwatch.StartNew() : null;
-            playerMapManager.UpdateMap(packet);
-            stopwatch?.Stop();
-            if (stopwatch != null)
-            {
-                KsCartographyTableModSystem.DebugLog(CoreClientAPI,
-                    $"[KCT Perf] Download batch applied: pieces={packet.Pieces.Count} writeMs={stopwatch.Elapsed.TotalMilliseconds:F1}");
-            }
+            MapWorker.Run(
+                packet.BlockPos,
+                playerMap =>
+                {
+                    var stopwatch = Settings.VerboseDebug ? System.Diagnostics.Stopwatch.StartNew() : null;
+                    playerMap.SaveMapPieces(packet.Pieces);
+                    if (stopwatch != null)
+                    {
+                        KsCartographyTableModSystem.DebugLog(CoreClientAPI,
+                            $"[KCT Perf] Download batch applied: pieces={packet.Pieces.Count} writeMs={stopwatch.Elapsed.TotalMilliseconds:F1}");
+                    }
+                    return true;
+                },
+                _ => OnDownloadedPiecesSaved(packet, currentPlayer),
+                () =>
+                {
+                    // The download still has to end, or the table would stay in use.
+                    if (packet.IsFinalBatch)
+                    {
+                        FinalizeDownload(packet, currentPlayer);
+                    }
+                });
+        }
+
+        private void OnDownloadedPiecesSaved(MapSyncPacket packet, IClientPlayer currentPlayer)
+        {
             if (!downloadedChunks.ContainsKey(currentPlayer.PlayerUID))
             {
                 downloadedChunks[currentPlayer.PlayerUID] = 0;
@@ -230,13 +265,43 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
 
             // Stage 2: fetch the pieces to upload in pages from the local map database
             // while the session runs, instead of loading them all into memory upfront.
-            List<FastVec2i> missingPositions = playerMapManager.GetMissingMapPiecePositions(blockEntity);
-            MapTransferSession session = new(byPlayer, block, blockPos, action, world, CoreClientAPI,
-                (lastPosition, limit) => playerMapManager.GetPageFromSortedPositions(missingPositions, lastPosition, limit));
+            MapTransferSession session = null;
+            List<FastVec2i> missingPositions = [];
+            MapPiecePage RequestPage(ulong lastPosition, int limit)
+            {
+                MapWorker.Run(
+                    blockPos,
+                    playerMap => playerMap.GetPageFromSortedPositions(missingPositions, lastPosition, limit),
+                    page => session.OnPageFetched(page),
+                    () => AbortUpload(sessionId, session, blockEntity));
+                return null; // delivered to the session later
+            }
+            session = new(byPlayer, block, blockPos, action, world, CoreClientAPI, RequestPage);
             activeSessions.Add(sessionId, session);
             blockEntity.SetWriting(true);
-            session.SendFirstBatch();
+
+            // Small tables only share waypoints, which the server already knows.
+            List<ulong> tablePieceIds = blockEntity.IsAdvanced ? [.. blockEntity.Map.ExploredAreasIds] : null;
+            MapWorker.Run(
+                blockPos,
+                playerMap => tablePieceIds == null ? [] : playerMap.GetMissingMapPiecePositions(tablePieceIds),
+                positions =>
+                {
+                    missingPositions = positions;
+                    session.SendFirstBatch();
+                },
+                () => AbortUpload(sessionId, session, blockEntity));
             return true;
+        }
+
+        private void AbortUpload(string sessionId, MapTransferSession session, BlockEntityCartographyTable blockEntity)
+        {
+            if (activeSessions.Get(sessionId) == session)
+            {
+                activeSessions.Remove(sessionId);
+                blockEntity.EndUse(session.Player);
+            }
+            session.Dispose();
         }
 
         internal bool ContinueCartographyUploadSession(IPlayer byPlayer, float secondsUsed, BlockPos blockPos)
@@ -291,7 +356,8 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
         public void Dispose()
         {
             activeSessions.Values.Foreach((session) => session.Dispose());
-            playerMapManager.Dispose();
+            activeSessions.Clear();
+            mapWorker?.Dispose();
         }
     }
 }

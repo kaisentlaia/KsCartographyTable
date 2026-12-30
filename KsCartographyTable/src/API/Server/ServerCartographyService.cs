@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -68,64 +67,18 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         // How long a stopping server waits for the maps to be saved.
         private const int STOP_TIMEOUT_MS = 60000;
 
-        // Does all the work on the map databases, one job at a time and in order, so that
-        // the main thread never waits for them.
-        private readonly SerialDatabaseWorker<TableMapStorage> mapWorker;
-        private volatile bool isStopping;
+        private readonly BackgroundMapWorker<TableMapStorage> mapWorker;
 
-        /// <summary> True until the results of all the queued work were handled. </summary>
-        internal bool HasPendingMapWork => mapWorker.OutstandingJobs > 0;
+        internal bool HasPendingMapWork => mapWorker.HasPendingWork;
 
-        private SerialDatabaseWorker<TableMapStorage> StartMapWorker()
+        private BackgroundMapWorker<TableMapStorage> StartMapWorker()
         {
             string folder = Path.Combine(GamePaths.DataPath, "ModData", CoreServerAPI.World.SavegameIdentifier, CartographyTableConstants.MOD_ID);
-            // The waypoint positions are saved as text, so both threads must format numbers
-            // in the same way.
-            CultureInfo culture = CultureInfo.CurrentCulture;
-            return new SerialDatabaseWorker<TableMapStorage>(
-                () =>
-                {
-                    CultureInfo.CurrentCulture = culture;
-                    return new TableMapStorage(CoreServerAPI, folder);
-                },
-                callback =>
-                {
-                    if (!isStopping)
-                    {
-                        CoreServerAPI.Event.EnqueueMainThreadTask(callback, CartographyTableConstants.MOD_ID);
-                    }
-                },
-                // Acks already limit how much the players can queue, and work that keeps
-                // the maps consistent must never be refused.
-                maximumJobs: int.MaxValue,
-                maximumBytes: long.MaxValue);
-        }
-
-        /// <summary>
-        /// Queues work on the map databases. onDone and onError run on the main thread.
-        /// </summary>
-        private void RunInBackground<TResult>(BlockPos position, System.Func<TableMapStorage, TResult> work, Action<TResult> onDone, Action onError = null)
-        {
-            void Handle(Action handler)
-            {
-                try
-                {
-                    handler?.Invoke();
-                }
-                catch (Exception ex)
-                {
-                    CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Failed to handle the result of map work for the table at {position}: {ex}");
-                }
-            }
-
-            mapWorker.TryEnqueue(
-                work,
-                result => Handle(() => onDone?.Invoke(result)),
-                error =>
-                {
-                    CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Map work failed for the table at {position}: {error}");
-                    Handle(onError);
-                });
+            return new BackgroundMapWorker<TableMapStorage>(
+                CoreServerAPI.Logger,
+                () => new TableMapStorage(CoreServerAPI, folder),
+                callback => CoreServerAPI.Event.EnqueueMainThreadTask(callback, CartographyTableConstants.MOD_ID),
+                STOP_TIMEOUT_MS);
         }
 
         /// <summary>
@@ -136,7 +89,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         private void RunOnTableMap<TResult>(BlockEntityCartographyTable blockEntity, System.Func<ServerMapDB, TResult> work, Action<TResult> onDone = null, Action onFailed = null)
         {
             TableMapRequest request = MakeMapRequest(blockEntity);
-            RunInBackground(
+            mapWorker.Run(
                 blockEntity.Pos,
                 maps =>
                 {
@@ -486,7 +439,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             // Runs after the work already queued for this table.
             TableMapRequest request = MakeMapRequest(blockEntity);
             tableMapKeys.Remove(blockEntity);
-            RunInBackground<object>(blockEntity.Pos, maps =>
+            mapWorker.Run<object>(blockEntity.Pos, maps =>
             {
                 maps.Delete(request);
                 return null;
@@ -506,7 +459,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
         {
             TableMapRequest request = MakeMapRequest(blockEntity);
             tableMapKeys.Remove(blockEntity);
-            RunInBackground<object>(blockEntity.Pos, maps =>
+            mapWorker.Run<object>(blockEntity.Pos, maps =>
             {
                 maps.Release(request);
                 return null;
@@ -535,20 +488,6 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
         public void Dispose()
         {
-            // Finish saving before the server stops. The results can't be handled anymore.
-            isStopping = true;
-            mapWorker.Complete();
-            try
-            {
-                if (!mapWorker.Completion.Wait(STOP_TIMEOUT_MS))
-                {
-                    CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Some map data could not be saved in time before stopping.");
-                }
-            }
-            catch (AggregateException ex)
-            {
-                CoreServerAPI.Logger.Error($"{CartographyTableConstants.MAP_EVENT} Error while closing the map databases: {ex}");
-            }
             mapWorker.Dispose();
         }
 
