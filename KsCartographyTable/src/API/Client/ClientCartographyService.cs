@@ -204,7 +204,6 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Client
                 KsCartographyTableModSystem.ShowChatMessage(CoreClientAPI, currentPlayer, CartographyTableLangCodes.PLAYER_WAYPOINTS_UP_TO_DATE);
             }
             blockEntity.EndUse(currentPlayer);
-            blockEntity.SetPlayerSyncToNow(currentPlayer);
             if (!mapUpdated && !waypointsUpdated)
             {
                 return;

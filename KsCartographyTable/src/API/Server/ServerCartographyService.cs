@@ -290,7 +290,6 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
 
         private void FinalizeUpload(MapSyncPacket packet, BlockEntityCartographyTable blockEntity, IServerPlayer fromPlayer)
         {
-            blockEntity.SetPlayerSyncToNow(fromPlayer, markDirty: false);
             WaypointSnapshot waypoints = packet.IncludeWaypoints ? serverWaypointManager.TakeSnapshot(fromPlayer, blockEntity) : null;
             bool isAdvanced = blockEntity.IsAdvanced;
             RunOnTableMap(
@@ -301,12 +300,26 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                     {
                         tableMapManager.UpdateMap(fromPlayer, packet, mapDB);
                     }
-                    WaypointSyncResult waypointResult = waypoints == null ? new WaypointSyncResult(0,0,0,0) : serverWaypointManager.UpdateTableWaypoints(waypoints, mapDB);
-                    return (waypointResult, contents: TableMapContents.Read(mapDB));
+                    WaypointSyncResult waypointResult = new(0,0,0,0);
+                    DateTime? syncedAt = null;
+                    if (waypoints != null)
+                    {
+                        waypointResult = serverWaypointManager.UpdateTableWaypoints(waypoints, mapDB);
+                        // Players who missed a change stay out of date until they download.
+                        if (waypointResult.Rejected == 0 && !ServerWaypointManager.HasMissedDeletions(waypoints, mapDB))
+                        {
+                            syncedAt = DateTime.Now;
+                        }
+                    }
+                    return (waypointResult, syncedAt, contents: TableMapContents.Read(mapDB));
                 },
                 saved =>
                 {
                     CountUploadedChunks(fromPlayer, packet);
+                    if (saved.syncedAt is DateTime syncedAt)
+                    {
+                        blockEntity.SetPlayerLastSync(fromPlayer, syncedAt, markDirty: false);
+                    }
                     OnUploadSaved(packet, blockEntity, fromPlayer, saved.waypointResult, saved.contents);
                 },
                 () =>
@@ -334,17 +347,14 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
             {
                 KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_MAP_UP_TO_DATE);
             }  
-            if (!waypointResult.Synced && packet.IncludeWaypoints)
+            if (waypointResult.Rejected > 0)
             {
-                if (waypointResult.Rejected > 0)
-                {
-                    KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.PLAYER_WAYPOINTS_REJECTED, waypointResult.Rejected.ToString());
-                    CoreServerAPI.SendIngameError(fromPlayer, "mapfailure", Lang.Get(CartographyTableLangCodes.FAILURE_UPDATE_FIRST));
-                }
-                else
-                {
-                    KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_WAYPOINTS_UP_TO_DATE);                    
-                }
+                KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.PLAYER_WAYPOINTS_REJECTED, waypointResult.Rejected.ToString());
+                CoreServerAPI.SendIngameError(fromPlayer, "mapfailure", Lang.Get(CartographyTableLangCodes.FAILURE_UPDATE_FIRST));
+            }
+            else if (!waypointResult.Synced && packet.IncludeWaypoints)
+            {
+                KsCartographyTableModSystem.ShowChatMessage(CoreServerAPI, fromPlayer, CartographyTableLangCodes.TABLE_WAYPOINTS_UP_TO_DATE);
             }
 
             if (km2 == 0 && !waypointResult.Synced)
@@ -558,6 +568,7 @@ namespace Kaisentlaia.KsCartographyTableMod.API.Server
                     if (changes != null)
                     {
                         session.WaypointSyncResult = serverWaypointManager.UpdatePlayerWaypoints(forPlayer, changes);
+                        blockEntity.SetPlayerLastSync(forPlayer, changes.SyncedAt, markDirty: false);
                     }
                     session.SendFirstBatch();
                 },

@@ -185,16 +185,19 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             }
         }
 
-        internal DateTime GetPlayerLastDownload(IPlayer forPlayer)
+        internal DateTime GetPlayerLastSync(IPlayer forPlayer)
         {
             EnsureMap();
             return Map.GetPlayerLastSync(forPlayer);
         }
 
-        internal void SetPlayerSyncToNow(IPlayer player, bool markDirty = true)
+        /// <summary>
+        /// Remembers until when the player knows all the waypoint changes on the table.
+        /// </summary>
+        internal void SetPlayerLastSync(IPlayer player, DateTime syncedAt, bool markDirty = true)
         {
             EnsureMap();
-            Map.SetPlayerLastSync(player);
+            Map.SetPlayerLastSync(player, syncedAt);
             if (markDirty)
             {
                 MarkDirty();

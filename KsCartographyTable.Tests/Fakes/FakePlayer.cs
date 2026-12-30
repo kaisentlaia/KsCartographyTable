@@ -45,7 +45,7 @@ public class FakePlayer : IServerPlayer
     public int ItemCollectMode { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
     public int CurrentChunkSentRadius { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
 
-    public EnumClientState ConnectionState => throw new NotImplementedException();
+    public EnumClientState ConnectionState => EnumClientState.Offline;
 
     public string IpAddress => throw new NotImplementedException();
 

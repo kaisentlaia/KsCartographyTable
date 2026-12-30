@@ -341,14 +341,9 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 .LocalDateTime;
         }
 
-        internal void SetPlayerLastSync(IPlayer forPlayer)
+        internal void SetPlayerLastSync(IPlayer forPlayer, DateTime syncedAt)
         {
-            long now = ((DateTimeOffset)DateTime.Now.ToUniversalTime()).ToUnixTimeMilliseconds();
-            if (LastPlayerSyncs.TryAdd(forPlayer.PlayerUID, now))
-            {
-                return;
-            }
-            LastPlayerSyncs[forPlayer.PlayerUID] = now;
+            LastPlayerSyncs[forPlayer.PlayerUID] = ((DateTimeOffset)syncedAt.ToUniversalTime()).ToUnixTimeMilliseconds();
         }
     }
 }

@@ -49,9 +49,10 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
     internal sealed record WaypointSnapshot(IPlayer Player, DateTime LastSync, List<Waypoint> Waypoints, List<string> DeletedWaypointIds);
 
     /// <summary>
-    /// What a download changes on the player's map, to be applied on the main thread.
+    /// What a download changes on the player's map, to be applied on the main thread. After
+    /// that, the player knows all the changes made until SyncedAt.
     /// </summary>
-    internal sealed record WaypointChanges(List<Waypoint> Added, List<CartographyWaypoint> Updated, List<CartographyWaypoint> Deleted);
+    internal sealed record WaypointChanges(List<Waypoint> Added, List<CartographyWaypoint> Updated, List<CartographyWaypoint> Deleted, DateTime SyncedAt);
 
 	public class ServerWaypointManager
 	{
@@ -294,7 +295,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                 Title = waypoint.Title,
                 Pinned = waypoint.Pinned
             })];
-            return new(player, blockEntity.GetPlayerLastDownload(player), waypoints, GetDeletedWaypointsIds(player));
+            return new(player, blockEntity.GetPlayerLastSync(player), waypoints, GetDeletedWaypointsIds(player));
         }
 
         /// <summary> Runs on the worker: must not use the game's waypoints. </summary>
@@ -372,9 +373,20 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             return new WaypointSyncResult(createdCount, updatedWaypoints.Count, rejectedWaypoints.Count, deletedWaypoints.Count);
         }
 
+        /// <summary>
+        /// Runs on the worker. True if the player's map still has waypoints that were deleted
+        /// from the table since their last sync: only a download can tell them.
+        /// </summary>
+        internal static bool HasMissedDeletions(WaypointSnapshot snapshot, ServerMapDB mapDB)
+        {
+            return mapDB.GetDeletedWaypointsForPlayer(snapshot.Player, snapshot.LastSync)
+                .Exists(deleted => snapshot.Waypoints.Exists(waypoint => waypoint.Guid == deleted.Guid));
+        }
+
         /// <summary> Runs on the worker: must not use the game's waypoints. </summary>
         internal WaypointChanges GetPlayerChanges(WaypointSnapshot snapshot, ServerMapDB mapDB)
         {
+            DateTime syncedAt = DateTime.Now;
             IPlayer forPlayer = snapshot.Player;
             List<Waypoint> addedWaypoints = [];
             List<CartographyWaypoint> playerSharedWaypoints = mapDB.GetPlayerSharedWaypoints(forPlayer);
@@ -451,7 +463,7 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
             mapDB.CreateWaypoints(matchingPlayerWaypoints);
             mapDB.CreateWaypoints(newSharedWaypoints);
 
-            return new WaypointChanges(addedWaypoints, updatedWaypointsForPlayer, deletedWaypointsForPlayer);
+            return new WaypointChanges(addedWaypoints, updatedWaypointsForPlayer, deletedWaypointsForPlayer, syncedAt);
         }
 
         /// <summary> Main thread only. </summary>

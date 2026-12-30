@@ -34,7 +34,7 @@ public class FakeCoreServerApi : ICoreServerAPI
 
     public IServerWorldAccessor World { get { return world; } }
 
-    public ILogger Logger => Substitute.For<ILogger>();
+    public ILogger Logger { get; } = Substitute.For<ILogger>();
     public string[] CmdlArguments => throw new NotImplementedException();
 
     public IChatCommandApi ChatCommands => Substitute.For<IChatCommandApi>();
@@ -45,7 +45,7 @@ public class FakeCoreServerApi : ICoreServerAPI
 
     public IAssetManager Assets { get { return new FakeAssetManager(); } }
 
-    public IModLoader ModLoader => Substitute.For<IModLoader>();
+    public IModLoader ModLoader { get; } = Substitute.For<IModLoader>();
 
     public ITagRegistry<TagSet> CollectibleTagRegistry => throw new NotImplementedException();
 
@@ -60,6 +60,9 @@ public class FakeCoreServerApi : ICoreServerAPI
     IWorldAccessor ICoreAPI.World => World;
 
     INetworkAPI ICoreAPI.Network => Network;
+
+    /// <summary> The errors shown on the players' screens. </summary>
+    public List<(string PlayerUid, string Message)> IngameErrors { get; } = [];
 
     public FakeCoreServerApi(string savegameIdentifier, IBlockAccessor blockAccessor = null)
     {
@@ -232,7 +235,7 @@ public class FakeCoreServerApi : ICoreServerAPI
 
     public void SendIngameError(IServerPlayer player, string errorCode, string text = null, params object[] langparams)
     {
-        return;
+        IngameErrors.Add((player.PlayerUID, text));
     }
 
     public void SendMessage(IPlayer player, int groupId, string message, EnumChatType chatType, string data = null)
