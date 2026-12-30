@@ -418,7 +418,8 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
                             Guid = sharedWaypoint.Guid,
                             Icon = sharedWaypoint.Icon,
                             OwningPlayerUid = sharedWaypoint.OwningPlayerUid,
-                            Title = sharedWaypoint.Title
+                            Title = sharedWaypoint.Title,
+                            Pinned = sharedWaypoint.Pinned
                         };
                         WaypointMapLayer.Waypoints.Add(newWaypoint);
                         createdCount++;
