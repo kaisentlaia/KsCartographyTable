@@ -12,8 +12,11 @@ using Vintagestory.API.Config;
 namespace Kaisentlaia.KsCartographyTableMod.API.Common;
 
 [HarmonyPatch]
-public class KsCartographyTableModSystem(bool disableCommands = false, bool disableHarmony = false) : ModSystem
+public class KsCartographyTableModSystem(bool disableCommands, bool disableHarmony) : ModSystem
 {
+    // The game creates mod systems through a real parameterless constructor
+    public KsCartographyTableModSystem() : this(false, false) { }
+
 
     // TODO adjust collision boxes
     // TODO update it labels
