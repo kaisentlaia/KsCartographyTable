@@ -121,11 +121,23 @@ namespace Kaisentlaia.KsCartographyTableMod.GameContent
 				// Client side: PlayerMapDbReader opens the player's own (game-owned)
 				// map database. The same covering index makes the upload session-start
 				// id scan fast (the game's own map writes maintain it transparently).
-				// Best effort: if the database is locked or read-only, keep the slow
-				// scan instead of failing.
+				// That connection is read-only, so the index is created through a separate
+				// short-lived writable one. Best effort: if the database is locked or
+				// write protected, keep the slow scan instead of failing. The timeout
+				// only limits the wait for a lock (this is the client main thread), not
+				// the one-time index build.
 				try
 				{
-					using SqliteCommand createPositionIndexCmd = sqliteConn.CreateCommand();
+					SqliteConnectionStringBuilder connectionString = new()
+					{
+						DataSource = databaseFileName,
+						Mode = SqliteOpenMode.ReadWrite,
+						Pooling = false,
+						DefaultTimeout = 1
+					};
+					using SqliteConnection writableConn = new(connectionString.ToString());
+					writableConn.Open();
+					using SqliteCommand createPositionIndexCmd = writableConn.CreateCommand();
 					createPositionIndexCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_mappiece_position ON mappiece(position);";
 					createPositionIndexCmd.ExecuteNonQuery();
 				}

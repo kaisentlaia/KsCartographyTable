@@ -5,7 +5,10 @@ using System.IO;
 using System.Linq;
 using Kaisentlaia.KsCartographyTableMod.API.Common;
 using Kaisentlaia.KsCartographyTableMod.GameContent;
+using Microsoft.Data.Sqlite;
+using NSubstitute;
 using NUnit.Framework;
+using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.GameContent;
 
@@ -67,6 +70,68 @@ public class ServerMapDBShould
             pieces[new FastVec2i(startX + i, i % 97)] = new MapPieceDB { Pixels = [.. Enumerable.Range(0, 1024)] };
         }
         return pieces;
+    }
+
+    /// <summary>
+    /// Opens the database like PlayerMapManager opens the player's own map: on the
+    /// client side and without requiring write access.
+    /// </summary>
+    private ServerMapDB OpenPlayerMapDBReader()
+    {
+        ICoreAPI clientApi = Substitute.For<ICoreAPI>();
+        clientApi.Side.Returns(EnumAppSide.Client);
+        ServerMapDB mapDB = new(clientApi);
+        string error = null;
+        mapDB.OpenOrCreate(dbPath, ref error, false, true, false);
+        Assert.That(error, Is.Null.Or.Empty, $"failed to open test database: {error}");
+        return mapDB;
+    }
+
+    private void CreatePlayerMap(int pieceCount)
+    {
+        using MapDB playerMap = new(Substitute.For<ILogger>());
+        string error = null;
+        playerMap.OpenOrCreate(dbPath, ref error, true, true, false);
+        Assert.That(error, Is.Null.Or.Empty, $"failed to create the player's map database: {error}");
+        playerMap.SetMapPieces(MakePieces(pieceCount));
+    }
+
+    private bool HasPositionIndex()
+    {
+        using SqliteConnection connection = new($"Data Source={dbPath};Pooling=false");
+        connection.Open();
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_mappiece_position'";
+        return Convert.ToInt32(command.ExecuteScalar()) == 1;
+    }
+
+    [Test]
+    public void IndexThePlayersOwnMapWhenOpenedOnTheClient()
+    {
+        CreatePlayerMap(300);
+        Assert.That(HasPositionIndex(), Is.False, "the game does not create this index");
+
+        using ServerMapDB reader = OpenPlayerMapDBReader();
+
+        Assert.That(reader.GetAllMapPiecesIds(), Has.Count.EqualTo(300));
+        Assert.That(HasPositionIndex(), Is.True, "the id scan at upload start needs the index to be fast");
+    }
+
+    [Test]
+    public void OpenThePlayersOwnMapWithoutTheIndexWhenItIsLocked()
+    {
+        CreatePlayerMap(300);
+        using SqliteConnection lockingConnection = new($"Data Source={dbPath};Pooling=false");
+        lockingConnection.Open();
+        using SqliteTransaction writeLock = lockingConnection.BeginTransaction();
+
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        using ServerMapDB reader = OpenPlayerMapDBReader();
+        stopwatch.Stop();
+
+        Assert.That(reader.GetAllMapPiecesIds(), Has.Count.EqualTo(300));
+        Assert.That(HasPositionIndex(), Is.False);
+        Assert.That(stopwatch.Elapsed.TotalSeconds, Is.LessThan(10), "a locked map must not freeze the game");
     }
 
     [Test]
